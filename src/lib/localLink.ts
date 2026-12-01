@@ -293,8 +293,11 @@ export async function localLinkHandler(path: string, input: any) {
         result = dataService.order.create(input);
         if (result) {
           await pushOrder(result);
-          reloadFromStorage(["sgf_orders"]);
+          // Cloud-first: push stock deductions to Firebase immediately
+          await pushProducts(dataService.stock.list());
+          reloadFromStorage(["sgf_orders", "sgf_products"]);
           window.dispatchEvent(new CustomEvent("firebaseDataReceived", { detail: { type: "orders", count: 1 } }));
+          window.dispatchEvent(new CustomEvent("firebaseDataReceived", { detail: { type: "products", count: 0 } }));
         }
         break;
       }
@@ -303,6 +306,8 @@ export async function localLinkHandler(path: string, input: any) {
         result = dataService.order.update({ id: oid, data: odata });
         if (result) {
           await pushOrder(result);
+          // Cloud-first: push stock changes (restore old + deduct new) to Firebase
+          await pushProducts(dataService.stock.list());
           // If order was cancelled via edit, also push the cancelled invoice
           if (odata?.status === "cancelled") {
             const cancelledInvoice = dataService.invoice.cancelInvoiceFromOrder(oid);
@@ -312,8 +317,9 @@ export async function localLinkHandler(path: string, input: any) {
               window.dispatchEvent(new CustomEvent("firebaseDataReceived", { detail: { type: "invoices", count: 1 } }));
             }
           }
-          reloadFromStorage(["sgf_orders"]);
+          reloadFromStorage(["sgf_orders", "sgf_products"]);
           window.dispatchEvent(new CustomEvent("firebaseDataReceived", { detail: { type: "orders", count: 1 } }));
+          window.dispatchEvent(new CustomEvent("firebaseDataReceived", { detail: { type: "products", count: 0 } }));
         }
         break;
       }
@@ -329,8 +335,11 @@ export async function localLinkHandler(path: string, input: any) {
             window.dispatchEvent(new CustomEvent("firebaseDataReceived", { detail: { type: "invoices", count: 1 } }));
           }
           await removeOrder(id);
-          reloadFromStorage(["sgf_orders"]);
+          // Cloud-first: push restored stock to Firebase
+          await pushProducts(dataService.stock.list());
+          reloadFromStorage(["sgf_orders", "sgf_products"]);
           window.dispatchEvent(new CustomEvent("firebaseDataReceived", { detail: { type: "orders", count: 0 } }));
+          window.dispatchEvent(new CustomEvent("firebaseDataReceived", { detail: { type: "products", count: 0 } }));
         }
         break;
       }
@@ -339,6 +348,8 @@ export async function localLinkHandler(path: string, input: any) {
         result = dataService.order.update({ id: cancelId, data: { status: "cancelled", cancellationReason: reason, updatedAt: new Date().toISOString() } });
         if (result) {
           await pushOrder(result);
+          // Cloud-first: push restored stock to Firebase
+          await pushProducts(dataService.stock.list());
           // Also cancel the linked invoice
           const cancelledInvoice = dataService.invoice.cancelInvoiceFromOrder(cancelId);
           if (cancelledInvoice) {
@@ -346,8 +357,9 @@ export async function localLinkHandler(path: string, input: any) {
             reloadFromStorage(["sgf_invoices"]);
             window.dispatchEvent(new CustomEvent("firebaseDataReceived", { detail: { type: "invoices", count: 1 } }));
           }
-          reloadFromStorage(["sgf_orders"]);
+          reloadFromStorage(["sgf_orders", "sgf_products"]);
           window.dispatchEvent(new CustomEvent("firebaseDataReceived", { detail: { type: "orders", count: 1 } }));
+          window.dispatchEvent(new CustomEvent("firebaseDataReceived", { detail: { type: "products", count: 0 } }));
         }
         break;
       }
@@ -355,14 +367,17 @@ export async function localLinkHandler(path: string, input: any) {
         result = dataService.order.updateStatus(input);
         if (result) {
           await pushOrder(result.order);
+          // Cloud-first: push stock changes to Firebase (restored on cancel)
+          await pushProducts(dataService.stock.list());
           // If the order was cancelled, also push the cancelled invoice to Firebase
           if (result.cancelledInvoice) {
             await pushInvoice(result.cancelledInvoice);
             reloadFromStorage(["sgf_invoices"]);
             window.dispatchEvent(new CustomEvent("firebaseDataReceived", { detail: { type: "invoices", count: 1 } }));
           }
-          reloadFromStorage(["sgf_orders"]);
+          reloadFromStorage(["sgf_orders", "sgf_products"]);
           window.dispatchEvent(new CustomEvent("firebaseDataReceived", { detail: { type: "orders", count: 1 } }));
+          window.dispatchEvent(new CustomEvent("firebaseDataReceived", { detail: { type: "products", count: 0 } }));
         }
         break;
       }
@@ -379,8 +394,11 @@ export async function localLinkHandler(path: string, input: any) {
         result = dataService.order.convertQuoteToOrder(input);
         if (result) {
           await pushOrder(result);
-          reloadFromStorage(["sgf_orders"]);
+          // Cloud-first: push stock deductions to Firebase
+          await pushProducts(dataService.stock.list());
+          reloadFromStorage(["sgf_orders", "sgf_products"]);
           window.dispatchEvent(new CustomEvent("firebaseDataReceived", { detail: { type: "orders", count: 1 } }));
+          window.dispatchEvent(new CustomEvent("firebaseDataReceived", { detail: { type: "products", count: 0 } }));
         }
         break;
       }
@@ -1581,9 +1599,13 @@ export async function localLinkHandler(path: string, input: any) {
       case "creditNote.create": {
         result = dataService.creditNote.create(input);
         if (result) {
-          await pushCreditNote(result);
-          reloadFromStorage(["sgf_creditNotes"]);
+          await pushCreditNote(result.creditNote || result);
+          // Cloud-first: push returned stock to Firebase
+          await pushProducts(dataService.stock.list());
+          if (result.updatedInvoice) await pushInvoice(result.updatedInvoice);
+          reloadFromStorage(["sgf_creditNotes", "sgf_products", "sgf_invoices"]);
           window.dispatchEvent(new CustomEvent("firebaseDataReceived", { detail: { type: "creditNotes", count: 1 } }));
+          window.dispatchEvent(new CustomEvent("firebaseDataReceived", { detail: { type: "products", count: 0 } }));
         }
         break;
       }

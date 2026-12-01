@@ -3041,21 +3041,15 @@ const dataService = {
       };
     },
     getSalesReps: () => {
-      // Merge sales reps from three sources:
-      // 1. Active users with sales_rep role (from Firebase-synced users)
-      // 2. Legacy SALES_REPS array (for backward compatibility)
-      // 3. Customer salesRepName fields (so newly assigned reps show in filters)
-      const fromUsers = users
-        .filter((u: any) => u.role === "sales_rep" && u.isActive !== false)
-        .map((u: any) => u.name);
-      const fromLegacy = getCurrentSalesReps().map((r) => r.name);
-      const fromCustomers = customers
-        .map((c: any) => c.salesRepName)
-        .filter((name: any) => !!name);
-      // Deduplicate and sort
-      const allReps = Array.from(new Set([...fromUsers, ...fromLegacy, ...fromCustomers]))
+      // Use ONLY the sales reps list (single source of truth).
+      // Previously this merged users + legacy + customer names, which caused
+      // stale deleted rep names to persist in the dropdown from customer records.
+      const reps = getCurrentSalesReps();
+      const allReps = reps
+        .filter((r: any) => r.isActive !== false)
+        .map((r: any) => r.name)
         .sort((a: string, b: string) => a.localeCompare(b));
-      return allReps;
+      return Array.from(new Set(allReps));
     },
     bulkUpload: (items: any[]) => {
       // Normalize name: trim, collapse multiple spaces, lowercase

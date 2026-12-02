@@ -302,7 +302,7 @@ export default function PurchaseOrderDetailPage() {
             <strong>Customer VAT:</strong> ${customer?.vatNumber || "-"}
           </div>
           <div style="text-align:right;">
-            <strong>Print Date:</strong> ${new Date().toLocaleDateString("en-ZA")}<br/>
+            <strong>Print Date:</strong> ${new Date().toLocaleString("en-ZA", { dateStyle: "medium", timeStyle: "short" })}<br/>
             <strong>Due Date:</strong> ${po.dueDate || "-"}<br/>
             <strong>Memo Date:</strong> ${po.memoDate || "-"}
           </div>

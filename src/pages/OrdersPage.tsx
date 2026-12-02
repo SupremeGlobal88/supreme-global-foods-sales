@@ -1019,6 +1019,7 @@ export default function OrdersPage() {
   <div class="info-section">
     <div><div class="label">Quote Number</div><div class="value" style="color:${cfg.documentColor};font-size:14px;">${order.orderNumber}</div></div>
     <div><div class="label">Date</div><div class="value">${fmtDate(orderDate)}</div></div>
+    <div><div class="label">Printed</div><div class="value">${new Date().toLocaleString("en-ZA", { dateStyle: "medium", timeStyle: "short" })}</div></div>
     <div><div class="label">Valid Until</div><div class="value" style="color:#6366F1;">${fmtDate(validUntil)}</div></div>
     <div><div class="label">Prepared By</div><div class="value">${customer?.salesRepName || order.salesRepName || "N/A"}</div></div>
     <div class="full-width" style="margin-top:4px;border-top:1px solid #e0e0e0;padding-top:8px;">

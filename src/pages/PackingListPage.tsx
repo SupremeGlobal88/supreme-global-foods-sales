@@ -147,6 +147,7 @@ export default function PackingListPage() {
     const totalBundles = lines.reduce((s: number, l: any) => s + (l.quantityBundles || 0), 0);
     const totalGross = lines.reduce((s: number, l: any) => s + (l.grossWeight || 0), 0);
     const totalNet = lines.reduce((s: number, l: any) => s + (l.netWeight || 0), 0);
+    const printedAt = new Date().toLocaleString("en-ZA", { dateStyle: "medium", timeStyle: "short" });
 
     const w = window.open("", "_blank");
     if (!w) return;
@@ -192,6 +193,10 @@ export default function PackingListPage() {
             <tr>
               <td style="padding:3px 0;font-weight:bold;">Date:</td>
               <td style="padding:3px 0;">${poDate}</td>
+            </tr>
+            <tr>
+              <td style="padding:3px 0;font-weight:bold;">Printed:</td>
+              <td style="padding:3px 0;">${printedAt}</td>
             </tr>
             <tr>
               <td style="padding:3px 0;font-weight:bold;">Product Information:</td>

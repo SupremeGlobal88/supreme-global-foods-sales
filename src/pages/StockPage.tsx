@@ -355,7 +355,13 @@ export default function StockPage() {
     reader.readAsArrayBuffer(file);
   }
 
-  const filtered = (stockItems || []).filter((item) => !category || item.category === category);
+  const filtered = (stockItems || [])
+    .filter((item) => !category || item.category === category)
+    // Sort: in_stock first, then low_stock, then out_of_stock (helps sales reps check availability quickly)
+    .sort((a, b) => {
+      const rank = (s: string) => s === "in_stock" ? 0 : s === "low_stock" ? 1 : s === "out_of_stock" ? 2 : 3;
+      return (rank(a.status) - rank(b.status)) || String(a.name || "").localeCompare(String(b.name || ""));
+    });
 
   return (
     <div className="space-y-6">

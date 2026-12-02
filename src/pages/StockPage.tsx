@@ -308,6 +308,20 @@ export default function StockPage() {
         }
 
         if (items.length > 0) {
+          // Safety check: warn if every single quantity is 0
+          const allZero = items.every((it: any) => (it.quantity || 0) === 0);
+          if (allZero) {
+            const proceed = window.confirm(
+              `WARNING: All ${items.length} products have 0 quantity.\n\n` +
+              `This will set EVERY product's stock on hand to 0.\n\n` +
+              `Are you sure you want to continue?\n\n` +
+              `Click Cancel to abort and check your file.`
+            );
+            if (!proceed) {
+              setUploadStatus("Upload cancelled — all quantities were 0.");
+              return;
+            }
+          }
           setUploadStatus(`Parsed ${items.length} products. Uploading...`);
           const uploadBatch = new Date().toISOString();
           bulkUpload.mutate({ items, uploadBatch }, {

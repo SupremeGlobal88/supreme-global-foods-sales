@@ -5,6 +5,7 @@
   "type": "module",
   "sideEffects": [
     "src/lib/dataServiceExtras.ts",
+    "src/lib/firebaseSync.ts",
     "*.css"
   ],
   "scripts": {

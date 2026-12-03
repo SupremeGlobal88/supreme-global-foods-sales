@@ -1443,15 +1443,30 @@ function repairCreditAllocations(): number {
     const existingCredits = inv.creditAllocations || [];
 
     // Reconstruct expected creditAllocations from credit note data
+    // Check BOTH cn.allocations (newer format) AND cn.invoiceId (older format
+    // where the credit note was created directly against an invoice)
     const expectedCredits: any[] = [];
     for (const cn of creditNotes) {
       if (cn.voided) continue; // skip voided credit notes
+      // Newer format: credit note has allocations array
       for (const alloc of (cn.allocations || [])) {
         if (alloc.invoiceId == inv.id) {
           expectedCredits.push({
             creditNoteId: cn.id,
             amount: alloc.amount,
             allocatedAt: alloc.allocatedAt,
+          });
+        }
+      }
+      // Older format: credit note has direct invoiceId link (no allocations array)
+      // Only count it if NOT already added via allocations above
+      if (cn.invoiceId != null && String(cn.invoiceId) === String(inv.id)) {
+        const alreadyAdded = expectedCredits.some((ec) => ec.creditNoteId == cn.id);
+        if (!alreadyAdded) {
+          expectedCredits.push({
+            creditNoteId: cn.id,
+            amount: cn.amount,
+            allocatedAt: cn.updatedAt || cn.createdAt,
           });
         }
       }

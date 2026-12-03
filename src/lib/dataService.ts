@@ -4109,6 +4109,19 @@ const dataService = {
           updatedInvoice = invoices[invIdx];
           saveItem("sgf_invoices", invoices);
         }
+
+        // ACCOUNTING PRINCIPLE: when the credit note is auto-applied to its
+        // source invoice on creation, consume the credit — set remainingAmount
+        // to 0 so it cannot be allocated again (prevents double-counting).
+        const cnIdx2 = creditNotes.findIndex((cn) => cn.id === creditNote.id);
+        if (cnIdx2 >= 0) {
+          creditNotes[cnIdx2] = {
+            ...creditNotes[cnIdx2],
+            remainingAmount: 0,
+            updatedAt: new Date().toISOString(),
+          };
+          saveItem("sgf_creditNotes", creditNotes);
+        }
       }
 
       // Return stock to inventory for each credited line item

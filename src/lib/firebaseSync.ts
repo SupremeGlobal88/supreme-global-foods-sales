@@ -565,8 +565,15 @@ export function initAutoSync(): () => void {
 
   // After initial Firebase snapshots have populated localStorage, repair any
   // credit notes that were never applied to their source invoices (pre-fix
-  // data). Idempotent — runs once per session.
-  setTimeout(() => { repairCreditNoteApplications(); }, 5000);
+  // data). Throttled to once per day per device to avoid slowing every load.
+  try {
+    const lastRepair = Number(localStorage.getItem("sgf_creditRepairLast") || 0);
+    const dayMs = 24 * 60 * 60 * 1000;
+    if (Date.now() - lastRepair > dayMs) {
+      localStorage.setItem("sgf_creditRepairLast", String(Date.now()));
+      setTimeout(() => { repairCreditNoteApplications(); }, 5000);
+    }
+  } catch { /* non-fatal */ }
 
   return () => { unsubs.forEach((u) => u()); };
 }

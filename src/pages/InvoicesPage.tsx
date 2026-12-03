@@ -1201,7 +1201,26 @@ export default function InvoicesPage() {
               {filtered.length === 0 && (
                 <tr><td colSpan={8} className="text-center py-8 text-[#8A8B8C] font-body">No invoices found.</td></tr>
               )}
-              {filtered.map((inv: any) => {
+              {(() => {
+                // Pre-group receipts by invoiceId ONCE — avoids O(n²) filter
+                // inside the row render loop (was filtering allReceipts per row)
+                const receiptsByInvoice: Record<string, any[]> = {};
+                for (const r of (allReceipts || [])) {
+                  const key = String(r?.invoiceId);
+                  if (!receiptsByInvoice[key]) receiptsByInvoice[key] = [];
+                  receiptsByInvoice[key].push(r);
+                }
+                // Pagination: only render first 200 invoices for speed
+                const PAGE_SIZE = 200;
+                const visible = filtered.slice(0, PAGE_SIZE);
+                const remaining = filtered.length - visible.length;
+                return (<>
+                {remaining > 0 && (
+                  <div style={{ padding: "12px 16px", color: "#888", fontSize: 13, borderBottom: "1px solid #222" }}>
+                    Showing {visible.length} of {filtered.length} invoices — use search or filters to narrow results
+                  </div>
+                )}
+                {visible.map((inv: any) => {
                 const isExp = expanded === inv.id;
                 const tot = Number(inv.total || 0);
                 const isSample = inv.orderType === "sample" || (inv.notes || "").includes("Sample");
@@ -1209,8 +1228,8 @@ export default function InvoicesPage() {
                 const paid = Number(inv.amountPaid || 0);
                 const bal = typeof inv.balanceDue === "number" ? inv.balanceDue : (tot - paid);
                 const displayBal = isSample ? 0 : bal;
-                // Use loose equality (==) — Firebase may convert number IDs to strings
-                const invReceipts = (allReceipts || []).filter((r: any) => r.invoiceId == inv.id);
+                // Use pre-grouped receipts (loose equality — Firebase may convert IDs to strings)
+                const invReceipts = receiptsByInvoice[String(inv.id)] || [];
                 return (
                   <>
                     <tr
@@ -1674,7 +1693,9 @@ export default function InvoicesPage() {
                     )}
                   </>
                 );
-              })}
+                })}
+                </>);
+              })()}
             </tbody>
           </table>
         </div>

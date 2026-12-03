@@ -137,10 +137,7 @@ export default function Dashboard() {
         return s === "cancelled" || s === "canceled" || s === "cancel";
       };
       const repOrders = filteredOrders.filter((o: any) => {
-        // Match by order's rep first, fallback to customer's current rep (same rule as getSalesBreakdown)
-        const repName = o.salesRepName ||
-          (customersQuery.data || []).find((c: any) => c.id === o.customerId)?.salesRepName || "";
-        return repName === name && o.orderType !== "sample" && o.orderType !== "quote" && !isCancelled(o);
+        return o.salesRepName === name && o.orderType !== "sample" && o.orderType !== "quote" && !isCancelled(o);
       });
       // Include corporate purchase orders for this rep in selected month
       // Use po.salesRepName/total if stored directly (new pattern), fallback to corporateCustomer lookup (existing POs)

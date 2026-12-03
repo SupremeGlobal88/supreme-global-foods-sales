@@ -296,9 +296,21 @@ if (!(dataService as any).salesRep) {
       let totalWeek = 0;
       let totalMonth = 0;
 
+      // Exclude sample orders, quotes, and cancelled orders from rep sales totals
+      // (matches the logic in salesRep.getStats used by the Sales Rep Overview table)
+      const isExcludedOrder = (o: any) => {
+        const t = String(o?.orderType || "").toLowerCase();
+        if (t === "sample" || t === "quote") return true;
+        const s = String(o?.status || "").toLowerCase();
+        if (s === "cancelled" || s === "canceled") return true;
+        return false;
+      };
+
       const repSales = reps.map((rep: any) => {
         const repName = rep.name;
-        const repOrders = allOrders.filter((o: any) => getRepFromOrderCustomer(o) === repName);
+        const repOrders = allOrders.filter((o: any) =>
+          getRepFromOrderCustomer(o) === repName && !isExcludedOrder(o)
+        );
 
         const todaySales = repOrders
           .filter((o: any) => {

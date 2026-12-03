@@ -563,6 +563,11 @@ export function initAutoSync(): () => void {
   // Flush any pending pushes that were queued before Firebase was ready
   flushPendingPushes();
 
+  // After initial Firebase snapshots have populated localStorage, repair any
+  // credit notes that were never applied to their source invoices (pre-fix
+  // data). Idempotent — runs once per session.
+  setTimeout(() => { repairCreditNoteApplications(); }, 5000);
+
   return () => { unsubs.forEach((u) => u()); };
 }
 
@@ -635,6 +640,98 @@ function subscribeToPackingListLines(handler: (items: any[]) => void) {
 }
 function subscribeToSystemLogs(handler: (items: any[]) => void) {
   return createSubscription("systemLogs", "sgf_systemLogs", handler);
+}
+
+// =============================================================================
+// CREDIT NOTE REPAIR
+// Ensures credit notes created from invoices are actually applied:
+// invoice balance reduced AND credit consumed (remainingAmount reduced).
+// Fixes historical data from before the accounting fix. Runs once per session
+// after the initial Firebase snapshot has populated localStorage.
+// =============================================================================
+
+let creditRepairDone = false;
+
+export async function repairCreditNoteApplications(): Promise<void> {
+  if (creditRepairDone) return;
+  creditRepairDone = true;
+  if (!isFirebaseReady()) return;
+  try {
+    const invoicesRaw = localStorage.getItem("sgf_invoices");
+    const creditNotesRaw = localStorage.getItem("sgf_creditNotes");
+    if (!invoicesRaw || !creditNotesRaw) return;
+    const invoices = JSON.parse(invoicesRaw);
+    const creditNotes = JSON.parse(creditNotesRaw);
+    if (!Array.isArray(invoices) || !Array.isArray(creditNotes)) return;
+
+    // Group active (non-voided) credit notes by their source invoice
+    const cnByInvoice: Record<string, any[]> = {};
+    for (const cn of creditNotes) {
+      if (!cn || cn.voided || cn.invoiceId == null) continue;
+      const k = String(cn.invoiceId);
+      (cnByInvoice[k] = cnByInvoice[k] || []).push(cn);
+    }
+
+    const fixedInvoices: any[] = [];
+    const fixedCNs: any[] = [];
+
+    for (const inv of invoices) {
+      if (!inv || inv.id == null) continue;
+      const linked = cnByInvoice[String(inv.id)];
+      if (!linked || linked.length === 0) continue;
+
+      const total = Number(inv.total) || 0;
+      const paid = Number(inv.amountPaid) || 0;
+      const outstanding = total - paid;
+      const cnTotal = linked.reduce((s, cn) => s + (Number(cn.amount) || 0), 0);
+      const correctBalance = Math.max(0, outstanding - cnTotal);
+
+      let invChanged = false;
+      if (Math.abs((Number(inv.balanceDue) || 0) - correctBalance) > 0.005) {
+        inv.balanceDue = correctBalance;
+        inv.status = correctBalance <= 0.005 ? "paid" : inv.status;
+        inv.updatedAt = new Date().toISOString();
+        invChanged = true;
+      } else if ((Number(inv.balanceDue) || 0) <= 0.005 && inv.status !== "paid" && inv.status !== "cancelled") {
+        inv.status = "paid";
+        inv.updatedAt = new Date().toISOString();
+        invChanged = true;
+      }
+
+      // Consume credit notes against the invoice, but PRESERVE genuine
+      // customer credit: a fully-paid invoice that later gets a return must
+      // keep the credit note as customer credit (customer is owed money).
+      let absorbLeft = Math.max(0, outstanding);
+      for (const cn of linked) {
+        const cnAmount = Number(cn.amount) || 0;
+        const absorbed = Math.min(absorbLeft, cnAmount);
+        const correctRemaining = cnAmount - absorbed;
+        absorbLeft -= absorbed;
+        if (Math.abs((Number(cn.remainingAmount) || 0) - correctRemaining) > 0.005) {
+          cn.remainingAmount = correctRemaining;
+          cn.updatedAt = new Date().toISOString();
+          fixedCNs.push(cn);
+        }
+      }
+
+      if (invChanged) fixedInvoices.push(inv);
+    }
+
+    if (fixedInvoices.length > 0) {
+      localStorage.setItem("sgf_invoices", JSON.stringify(invoices));
+      for (const inv of fixedInvoices) await pushInvoice(inv);
+      window.dispatchEvent(new CustomEvent("firebaseDataReceived", { detail: { type: "invoices", count: invoices.length } }));
+      console.log(`[repairCreditNoteApplications] fixed ${fixedInvoices.length} invoice(s)`);
+    }
+    if (fixedCNs.length > 0) {
+      localStorage.setItem("sgf_creditNotes", JSON.stringify(creditNotes));
+      for (const cn of fixedCNs) await pushCreditNote(cn);
+      window.dispatchEvent(new CustomEvent("firebaseDataReceived", { detail: { type: "creditNotes", count: creditNotes.length } }));
+      console.log(`[repairCreditNoteApplications] fixed ${fixedCNs.length} credit note(s)`);
+    }
+  } catch (err) {
+    console.error("[repairCreditNoteApplications] failed:", err);
+  }
 }
 
 // =============================================================================

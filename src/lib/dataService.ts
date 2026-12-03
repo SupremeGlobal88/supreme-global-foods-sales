@@ -4100,9 +4100,22 @@ const dataService = {
           const currentBalance = typeof inv.balanceDue === "number" ? inv.balanceDue : (inv.total || 0);
           // Reduce invoice balance by full credit amount (allow negative = overpayment)
           const newBalance = currentBalance - creditTotal;
+          // Record the credit allocation on the invoice so the load-time
+          // repair (which recalculates balance from creditAllocations) sees it
+          // and does not reset the balance back to the pre-credit amount.
+          const existingAlloc = Array.isArray(inv.creditAllocations) ? inv.creditAllocations : [];
           invoices[invIdx] = {
             ...inv,
             balanceDue: newBalance,
+            creditAllocations: [
+              ...existingAlloc,
+              {
+                creditNoteId: creditNote.id,
+                creditNoteNumber: creditNote.creditNoteNumber,
+                amount: creditTotal,
+                allocatedAt: new Date().toISOString(),
+              },
+            ],
             status: newBalance <= 0.01 ? "paid" : (inv.amountPaid > 0.01 ? "partially_paid" : "sent"),
             updatedAt: new Date().toISOString(),
           };

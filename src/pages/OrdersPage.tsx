@@ -678,6 +678,30 @@ export default function OrdersPage() {
       }
     }
 
+    // OPEN ORDER CHECK: Block if customer already has an open order (pending/picking/ready)
+    // Super Admin can override. Skipped when editing an existing order.
+    if (!editingOrder) {
+      const openStatuses = ["pending", "picking", "ready"];
+      const openOrders = (orders || []).filter((o: any) =>
+        Number(o.customerId) === Number(formData.customerId) &&
+        openStatuses.includes(o.status) &&
+        o.orderType !== "quote"
+      );
+      if (openOrders.length > 0 && !(isSuperAdmin && adminOverride)) {
+        const o = openOrders[0];
+        const items = o.items?.length || 0;
+        const total = Number(o.total || 0).toFixed(2);
+        const date = o.createdAt ? new Date(o.createdAt).toLocaleDateString("en-ZA") : "";
+        const list = openOrders.map((oo: any) =>
+          `  ${oo.orderNumber || oo.id} — ${oo.status?.toUpperCase()} — ${oo.items?.length || 0} items — R${Number(oo.total || 0).toFixed(2)} — ${oo.createdAt ? new Date(oo.createdAt).toLocaleDateString("en-ZA") : ""}`
+        ).join("\n");
+        return {
+          valid: false,
+          error: `CUSTOMER HAS OPEN ORDER${openOrders.length > 1 ? "S" : ""}:\n${list}\n\nEdit the existing order or get Super Admin approval to place another.`
+        };
+      }
+    }
+
     // ZERO AMOUNT VALIDATION: Calculate running total — reject if R0
     if (formData.orderType !== "sample" && formData.orderType !== "quote") {
       let runningSubtotal = 0;
@@ -1150,6 +1174,17 @@ export default function OrdersPage() {
     .sort((a: any, b: any) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
   const orderCheck = editingOrder && isAdmin ? canEditOrderBasic() : canPlaceOrder();
 
+  // Warning banner: show open orders for the selected customer
+  const customerOpenOrders = useMemo(() => {
+    if (!formData.customerId || editingOrder) return [];
+    const openStatuses = ["pending", "picking", "ready"];
+    return (orders || []).filter((o: any) =>
+      Number(o.customerId) === Number(formData.customerId) &&
+      openStatuses.includes(o.status) &&
+      o.orderType !== "quote"
+    );
+  }, [formData.customerId, orders, editingOrder]);
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
@@ -1520,6 +1555,31 @@ export default function OrdersPage() {
                       </div>
                     )}
                   </>
+                  {customerOpenOrders.length > 0 && (
+                    <div style={{
+                      marginTop: 8,
+                      padding: "10px 12px",
+                      backgroundColor: "rgba(212, 168, 67, 0.08)",
+                      border: "1px solid rgba(212, 168, 67, 0.35)",
+                      borderRadius: 6,
+                      fontSize: 12,
+                      color: "#D4A843",
+                    }}>
+                      <div style={{ fontWeight: 600, marginBottom: 4 }}>
+                        ⚠️ {customerOpenOrders.length} open order{customerOpenOrders.length > 1 ? "s" : ""} for this customer
+                      </div>
+                      {customerOpenOrders.map((o: any) => (
+                        <div key={o.id} style={{ color: "#B8A050", marginBottom: 2 }}>
+                          {o.orderNumber || o.id} — {o.status?.toUpperCase()} — {o.items?.length || 0} items — R{Number(o.total || 0).toFixed(2)} — {o.createdAt ? new Date(o.createdAt).toLocaleDateString("en-ZA") : ""}
+                        </div>
+                      ))}
+                      <div style={{ color: "#8A8B8C", marginTop: 4, fontSize: 11 }}>
+                        {isSuperAdmin
+                          ? "Super Admin: tick Admin Override to place another order."
+                          : "Edit the existing order or ask Super Admin to override."}
+                      </div>
+                    </div>
+                  )}
                 </div>
                 <div>
                   <label className="label-text block mb-1.5">Payment Terms</label>

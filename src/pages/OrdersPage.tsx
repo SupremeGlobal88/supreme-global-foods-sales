@@ -1583,9 +1583,22 @@ export default function OrdersPage() {
                 </div>
                 <div>
                   <label className="label-text block mb-1.5">Payment Terms</label>
-                  <select value={formData.paymentTerms} onChange={(e) => setFormData({ ...formData, paymentTerms: e.target.value as any })} className="input-field">
+                  <select
+                    value={formData.paymentTerms}
+                    disabled={!isSuperAdmin}
+                    title={!isSuperAdmin ? "Only Super Admin can change payment terms" : undefined}
+                    onChange={(e) => {
+                      if (!isSuperAdmin) return;
+                      setFormData({ ...formData, paymentTerms: e.target.value as any });
+                    }}
+                    className="input-field"
+                    style={!isSuperAdmin ? { color: "#8A8B8C", backgroundColor: "#111", opacity: 0.6, cursor: "not-allowed" } : {}}
+                  >
                     <option value="cod">COD</option><option value="7_days">7 Days</option><option value="14_days">14 Days</option><option value="30_days">30 Days</option>
                   </select>
+                  {!isSuperAdmin && (
+                    <div style={{ fontSize: 11, color: "#8A8B8C", marginTop: 4 }}>Only Super Admin can change payment terms</div>
+                  )}
                 </div>
               </div>
 

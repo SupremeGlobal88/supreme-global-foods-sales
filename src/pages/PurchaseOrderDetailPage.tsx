@@ -51,7 +51,7 @@ export default function PurchaseOrderDetailPage() {
   // Edit form state
   const [editForm, setEditForm] = useState({
     poNumber: "", orderDate: "", dueDate: "", memoDate: "",
-    shippingInstructions: "", notes: "",
+    shippingInstructions: "", notes: "", corporateCustomerId: 0,
     lineItems: [] as Array<{
       customerStockCode: string; customerDescription: string; dueDate: string;
       quantity: number; uom: string; unitPrice: number; linkedStockItemId: number | null;
@@ -206,6 +206,7 @@ export default function PurchaseOrderDetailPage() {
       memoDate: po.memoDate || "",
       shippingInstructions: po.shippingInstructions || "",
       notes: po.notes || "",
+      corporateCustomerId: po.corporateCustomerId || 0,
       lineItems: (po.lineItems || []).map((li: any) => ({
         customerStockCode: li.customerStockCode || "",
         customerDescription: li.customerDescription || "",
@@ -262,6 +263,7 @@ export default function PurchaseOrderDetailPage() {
       id: poId,
       data: {
         ...editForm,
+        corporateCustomerId: editForm.corporateCustomerId || po.corporateCustomerId,
         totalExclVat,
         vatAmount,
         totalInclVat: totalExclVat + vatAmount,
@@ -1056,6 +1058,20 @@ export default function PurchaseOrderDetailPage() {
               <div>
                 <label className="label-text">PO Number *</label>
                 <input required value={editForm.poNumber} onChange={(e) => setEditForm({ ...editForm, poNumber: e.target.value })} className="input-field w-full" />
+              </div>
+              {/* Row 1b: Corporate Customer */}
+              <div>
+                <label className="label-text">Corporate Customer</label>
+                <select
+                  value={editForm.corporateCustomerId || ""}
+                  onChange={(e) => setEditForm({ ...editForm, corporateCustomerId: Number(e.target.value) })}
+                  className="input-field w-full"
+                >
+                  <option value="">— Select Customer —</option>
+                  {(corporateCustomers || []).map((c: any) => (
+                    <option key={c.id} value={c.id}>{c.name}</option>
+                  ))}
+                </select>
               </div>
               {/* Row 2: Dates - 3 columns */}
               <div className="grid grid-cols-3 gap-3">

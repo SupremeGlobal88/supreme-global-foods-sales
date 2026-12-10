@@ -562,6 +562,9 @@ export default function InvoicesPage() {
           <div style="font-size:9px; color:#999; text-align:center; margin-top:6px;">Keep this copy for your records. Returns accepted within 7 days of invoice date only.</div>
         </div>
         `}
+        <div style="margin-top:10px; padding:8px 12px; background:#FFEBEE; border:2px solid #C62828; border-radius:3px; color:#C62828; font-size:11px; font-weight:800; text-align:center; letter-spacing:0.3px;">
+          NO CASH DEPOSIT ALLOWED INTO OUR BANK ACCOUNT - BANKING FEE WILL BE CHARGED ON THE NEXT INVOICE FOR CUSTOMER ACCOUNT TO BE SETTLED
+        </div>
         <div style="text-align:center; font-size:9px; color:#999; margin-top:12px; border-top:1px solid #ddd; padding-top:6px; line-height:1.5;">
           Banking: ${cfg.banking.bankName} | Acc: ${cfg.banking.accountName} | ${cfg.banking.accountNumber || banking.accountNumber} | Branch: ${cfg.banking.branchCode} | Quote invoice number with payment<br/>
           E&nbsp;&amp;&nbsp;OE. Thank you for your business!
@@ -849,7 +852,10 @@ export default function InvoicesPage() {
           <strong>NOTE:</strong> This credit note ${isSample ? "records the return of sample stock. No monetary value is applicable for sample orders." : "reduces the balance of the original invoice. If the invoice is already paid, the credit will be applied to the customer's account for future use."}
         </div>
 
-        <div style="margin-top:20px; text-align:center; font-size:9px; color:#999; border-top:1px solid #ddd; padding-top:8px; line-height:1.5;">
+        <div style="margin-top:14px; padding:8px 12px; background:#FFEBEE; border:2px solid #C62828; border-radius:3px; color:#C62828; font-size:11px; font-weight:800; text-align:center; letter-spacing:0.3px;">
+          NO CASH DEPOSIT ALLOWED INTO OUR BANK ACCOUNT - BANKING FEE WILL BE CHARGED ON THE NEXT INVOICE FOR CUSTOMER ACCOUNT TO BE SETTLED
+        </div>
+        <div style="margin-top:16px; text-align:center; font-size:9px; color:#999; border-top:1px solid #ddd; padding-top:8px; line-height:1.5;">
           <strong>${cfg.legalName}</strong> | ${cfg.address.street}, ${cfg.address.city}, ${cfg.address.province} | ${cfg.address.country}<br/>
           Banking: ${cfg.banking.bankName} | Acc: ${cfg.banking.accountName} | ${cfg.banking.accountNumber} | Branch: ${cfg.banking.branchCode}<br/>
           E&nbsp;&amp;&nbsp;OE. This is a system-generated credit note.
@@ -1035,6 +1041,9 @@ export default function InvoicesPage() {
         </div>
 
         ${closingBal > 0 ? `<div class="overdue-note">Please arrange payment within your agreed terms. Outstanding balance must be settled to avoid account hold.</div>` : ""}
+        <div style="margin:14px 0; padding:8px 12px; background:#FFEBEE; border:2px solid #C62828; border-radius:3px; color:#C62828; font-size:11px; font-weight:800; text-align:center; letter-spacing:0.3px;">
+          NO CASH DEPOSIT ALLOWED INTO OUR BANK ACCOUNT - BANKING FEE WILL BE CHARGED ON THE NEXT INVOICE FOR CUSTOMER ACCOUNT TO BE SETTLED
+        </div>
         <div class="footer">
           ${cfg.legalName} &nbsp;|&nbsp; ${cfg.address.street}, ${cfg.address.city}, ${cfg.address.province}, ${cfg.address.postalCode} &nbsp;|&nbsp; ${cfg.contact.phone}<br/>
           Banking: ${cfg.banking.bankName} | Acc: ${cfg.banking.accountNumber} | Branch: ${cfg.banking.branchCode} | Quote customer code with payment

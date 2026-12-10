@@ -293,8 +293,9 @@ export async function localLinkHandler(path: string, input: any) {
         result = dataService.order.create(input);
         if (result) {
           await pushOrder(result);
-          // Cloud-first: push stock deductions to Firebase immediately
-          await pushProducts(dataService.stock.list());
+          // Cloud-first: push stock deductions to Firebase — fire and forget
+          // (serial push of 200 products was adding ~20s dead wait before onSuccess)
+          pushProducts(dataService.stock.list());
           reloadFromStorage(["sgf_orders", "sgf_products"]);
           window.dispatchEvent(new CustomEvent("firebaseDataReceived", { detail: { type: "orders", count: 1 } }));
           window.dispatchEvent(new CustomEvent("firebaseDataReceived", { detail: { type: "products", count: 0 } }));
@@ -306,8 +307,8 @@ export async function localLinkHandler(path: string, input: any) {
         result = dataService.order.update({ id: oid, data: odata });
         if (result) {
           await pushOrder(result);
-          // Cloud-first: push stock changes (restore old + deduct new) to Firebase
-          await pushProducts(dataService.stock.list());
+          // Cloud-first: push stock changes — fire and forget for fast UI response
+          pushProducts(dataService.stock.list());
           // If order was cancelled via edit, also push the cancelled invoice
           if (odata?.status === "cancelled") {
             const cancelledInvoice = dataService.invoice.cancelInvoiceFromOrder(oid);
@@ -335,8 +336,8 @@ export async function localLinkHandler(path: string, input: any) {
             window.dispatchEvent(new CustomEvent("firebaseDataReceived", { detail: { type: "invoices", count: 1 } }));
           }
           await removeOrder(id);
-          // Cloud-first: push restored stock to Firebase
-          await pushProducts(dataService.stock.list());
+          // Cloud-first: push restored stock — fire and forget
+          pushProducts(dataService.stock.list());
           reloadFromStorage(["sgf_orders", "sgf_products"]);
           window.dispatchEvent(new CustomEvent("firebaseDataReceived", { detail: { type: "orders", count: 0 } }));
           window.dispatchEvent(new CustomEvent("firebaseDataReceived", { detail: { type: "products", count: 0 } }));
@@ -348,8 +349,8 @@ export async function localLinkHandler(path: string, input: any) {
         result = dataService.order.update({ id: cancelId, data: { status: "cancelled", cancellationReason: reason, updatedAt: new Date().toISOString() } });
         if (result) {
           await pushOrder(result);
-          // Cloud-first: push restored stock to Firebase
-          await pushProducts(dataService.stock.list());
+          // Cloud-first: push restored stock — fire and forget
+          pushProducts(dataService.stock.list());
           // Also cancel the linked invoice
           const cancelledInvoice = dataService.invoice.cancelInvoiceFromOrder(cancelId);
           if (cancelledInvoice) {
@@ -367,8 +368,8 @@ export async function localLinkHandler(path: string, input: any) {
         result = dataService.order.updateStatus(input);
         if (result) {
           await pushOrder(result.order);
-          // Cloud-first: push stock changes to Firebase (restored on cancel)
-          await pushProducts(dataService.stock.list());
+          // Cloud-first: push stock changes — fire and forget
+          pushProducts(dataService.stock.list());
           // If the order was cancelled, also push the cancelled invoice to Firebase
           if (result.cancelledInvoice) {
             await pushInvoice(result.cancelledInvoice);
@@ -394,8 +395,10 @@ export async function localLinkHandler(path: string, input: any) {
         result = dataService.order.convertQuoteToOrder(input);
         if (result) {
           await pushOrder(result);
-          // Cloud-first: push stock deductions to Firebase
-          await pushProducts(dataService.stock.list());
+          // Cloud-first: push stock deductions to Firebase — fire and forget
+          // so the UI responds immediately (pushing 200 products serially
+          // was adding ~20s of dead wait before onSuccess fired)
+          pushProducts(dataService.stock.list());
           reloadFromStorage(["sgf_orders", "sgf_products"]);
           window.dispatchEvent(new CustomEvent("firebaseDataReceived", { detail: { type: "orders", count: 1 } }));
           window.dispatchEvent(new CustomEvent("firebaseDataReceived", { detail: { type: "products", count: 0 } }));

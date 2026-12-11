@@ -667,6 +667,8 @@ export default function CollectionsPage() {
         <ActionModal
           action={showActionModal}
           invoice={selectedInvoice}
+          prefilledMessage={showActionModal === "email" || showActionModal === "sms" || showActionModal === "whatsapp" ? generateReminderText(selectedInvoice, selectedInvoice.bucket) : ""}
+          generateReminder={generateReminderText}
           onClose={() => setShowActionModal(null)}
           onSubmit={(data: any) => {
             const invId = selectedInvoice.id;
@@ -686,8 +688,25 @@ export default function CollectionsPage() {
   );
 }
 
-function ActionModal({ action, invoice, onClose, onSubmit }: { action: string; invoice: any; onClose: () => void; onSubmit: (data: any) => void }) {
-  const [notes, setNotes] = useState("");
+function printDailyReport(report: any) {
+  if (!report) return;
+  const pw = window.open("", "_blank");
+  if (!pw) return;
+  const buckets = report.byBucket || {};
+  const bucketCards = Object.entries(buckets).map(([bucket, items]: [string, any]) => {
+    const cfg = BUCKET_CONFIG[bucket] || BUCKET_CONFIG.days_1_2;
+    return '<div class="stat"><div class="stat-num" style="color:' + cfg.color + '">' + items.length + '</div><div class="stat-label">' + cfg.label + '</div></div>';
+  }).join("");
+  const rows = Object.entries(buckets).flatMap(([_, items]: [string, any]) => {
+    return items.map((inv: any) => '<tr><td>' + inv.invoiceNumber + '</td><td>' + (inv.customerName || inv.customer?.name || "") + '</td><td>R ' + inv.balanceDue.toFixed(2) + '</td><td>' + inv.daysOverdue + '</td><td>' + (BUCKET_CONFIG[inv.bucket]?.label || "") + '</td></tr>');
+  }).join("");
+  pw.document.write('<html><head><title>Daily Collections Report</title><style>body{font-family:Arial,sans-serif;padding:40px;max-width:900px;margin:0 auto;color:#333}.header{text-align:center;border-bottom:3px solid #D4A843;padding-bottom:20px;margin-bottom:30px}.stat{display:inline-block;padding:15px 25px;margin:10px;background:#f9f9f9;border-radius:8px;text-align:center}.stat-num{font-size:24px;font-weight:bold;color:#D4A843}.stat-label{font-size:12px;color:#666;text-transform:uppercase}table{width:100%;border-collapse:collapse;margin:20px 0}th{background:#f5f5f5;padding:10px;text-align:left;font-size:11px;text-transform:uppercase}td{padding:10px;border-bottom:1px solid #eee;font-size:13px}</style></head><body><div class="header"><h1 style="font-size:28px;color:#D4A843;margin:0">Supreme Global Foods</h1><p>Daily Collections Report - ' + report.today + '</p></div><div style="text-align:center">' + bucketCards + '</div><table><thead><tr><th>Invoice</th><th>Customer</th><th>Balance</th><th>Days Over</th><th>Bucket</th></tr></thead><tbody>' + rows + '</tbody></table></body></html>');
+  pw.document.close();
+  pw.print();
+}
+
+function ActionModal({ action, invoice, prefilledMessage, generateReminder, onClose, onSubmit }: { action: string; invoice: any; prefilledMessage?: string; generateReminder: (inv: any, bucket: string) => string; onClose: () => void; onSubmit: (data: any) => void }) {
+  const [notes, setNotes] = useState(prefilledMessage || "");
   const [promiseDate, setPromiseDate] = useState("");
   const [promisedAmount, setPromisedAmount] = useState("");
   const [holdReason, setHoldReason] = useState("");
@@ -780,7 +799,7 @@ function ActionModal({ action, invoice, onClose, onSubmit }: { action: string; i
         <div className="flex gap-2 pt-2">
           {action === "whatsapp" && (
             <button onClick={() => {
-              const notes = generateReminderText(invoice, invoice.bucket);
+              const notes = generateReminder(invoice, invoice.bucket);
               const clean = (invoice.customer?.phone || "").replace(/\s/g, "");
               const url = `https://wa.me/${clean.replace(/^\+/, "")}?text=${encodeURIComponent(notes)}`;
               window.open(url, "_blank");

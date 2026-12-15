@@ -661,8 +661,9 @@ export default function OrdersPage() {
           return { valid: false, error: `Credit limit exceeded. Limit: R ${creditLimit.toFixed(2)}, Outstanding: R ${outstanding.toFixed(2)}. Only Super Admin can override.` };
         }
       }
-      // Check COD overdue (2 days)
-      if (formData.paymentTerms === "cod") {
+      // Check COD overdue (2 days) — skip for sample orders (samples are free,
+      // no payment terms apply)
+      if (formData.paymentTerms === "cod" && formData.orderType !== "sample") {
         const twoDaysAgo = new Date(Date.now() - 2 * 86400000);
         const unpaidCOD = (invoices || [])
           .filter((inv: any) => {
@@ -680,7 +681,8 @@ export default function OrdersPage() {
 
     // OPEN ORDER CHECK: Block if customer already has an open order (pending/picking/ready)
     // Super Admin can override. Skipped when editing an existing order.
-    if (!editingOrder) {
+    // Sample orders are always allowed (free samples, no payment risk).
+    if (!editingOrder && formData.orderType !== "sample") {
       const openStatuses = ["pending", "picking", "ready"];
       const openOrders = (orders || []).filter((o: any) =>
         Number(o.customerId) === Number(formData.customerId) &&
@@ -1855,7 +1857,7 @@ export default function OrdersPage() {
                       .reduce((sum: number, inv: any) => sum + (inv.balanceDue || 0), 0);
                     if (outstanding >= creditLimit) blockingReasons.push(`Credit limit exceeded (R${outstanding.toFixed(2)} / R${creditLimit.toFixed(2)})`);
                   }
-                  if (formData.paymentTerms === "cod") {
+                  if (formData.paymentTerms === "cod" && formData.orderType !== "sample") {
                     const twoDaysAgo = new Date(Date.now() - 2 * 86400000);
                     const unpaidCOD = (invoices || [])
                       .filter((inv: any) => {

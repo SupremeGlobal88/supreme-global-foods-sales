@@ -23,7 +23,10 @@ export default function SalesRepInvoicesPage() {
   const myCustomerIds = new Set(myCustomers.map((c: any) => c.id));
 
   // Filter: only invoices for MY customers with balance due > 0
+  // Exclude cancelled invoices — they may still carry a balanceDue/total value
+  // from before cancellation but must not appear as outstanding
   const myOutstandingInvoices = (allInvoices || []).filter((inv: any) => {
+    if (inv.status === "cancelled") return false;
     const custId = inv.customerId;
     const custName = inv.customer?.name;
     // Match by customerId OR by customer name

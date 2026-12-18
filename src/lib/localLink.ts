@@ -393,7 +393,7 @@ export async function localLinkHandler(path: string, input: any) {
       }
       case "order.convertQuoteToOrder": {
         result = dataService.order.convertQuoteToOrder(input);
-        // result shape: { error: string|null, order: newOrder|null, invoice: generatedInvoice|null }
+        // result shape: { error: string|null, order: newOrder|null }
         if (result?.error) {
           // Surface error to the mutation's onError handler so the user sees it
           throw new Error(result.error);
@@ -405,8 +405,10 @@ export async function localLinkHandler(path: string, input: any) {
           const allOrders = dataService.order.list();
           const updatedQuote = allOrders.find((o: any) => o.id == input.quoteId);
           if (updatedQuote) await pushOrder(updatedQuote);
-          // Push the generated invoice to Firebase
-          if (result.invoice) await pushInvoice(result.invoice);
+          // Push the invoice that was generated during conversion (lookup by orderId)
+          const allInvoices = dataService.invoice.list();
+          const generatedInvoice = allInvoices.find((i: any) => i.orderId == result.order.id);
+          if (generatedInvoice) await pushInvoice(generatedInvoice);
           // Cloud-first: push stock deductions to Firebase (fire-and-forget)
           pushProducts(dataService.stock.list());
           reloadFromStorage(["sgf_orders", "sgf_products"]);

@@ -392,7 +392,10 @@ export async function localLinkHandler(path: string, input: any) {
         break;
       }
       case "order.convertQuoteToOrder": {
-        result = dataService.order.convertQuoteToOrder(input);
+        // Normalize input — page sends { quoteId }, dataService expects the scalar id
+        // (same normalization as appRouter: input?.quoteId || input)
+        const quoteId = input?.quoteId || input;
+        result = dataService.order.convertQuoteToOrder(quoteId);
         // result shape: { error: string|null, order: newOrder|null }
         if (result?.error) {
           // Surface error to the mutation's onError handler so the user sees it
@@ -403,7 +406,7 @@ export async function localLinkHandler(path: string, input: any) {
           await pushOrder(result.order);
           // Push the updated quote (now marked as "converted") to Firebase
           const allOrders = dataService.order.list();
-          const updatedQuote = allOrders.find((o: any) => o.id == input.quoteId);
+          const updatedQuote = allOrders.find((o: any) => o.id == quoteId);
           if (updatedQuote) await pushOrder(updatedQuote);
           // Push the invoice that was generated during conversion (lookup by orderId)
           const allInvoices = dataService.invoice.list();

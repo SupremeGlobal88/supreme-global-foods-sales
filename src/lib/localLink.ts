@@ -393,11 +393,21 @@ export async function localLinkHandler(path: string, input: any) {
       }
       case "order.convertQuoteToOrder": {
         result = dataService.order.convertQuoteToOrder(input);
-        if (result) {
-          await pushOrder(result);
-          // Cloud-first: push stock deductions to Firebase — fire and forget
-          // so the UI responds immediately (pushing 200 products serially
-          // was adding ~20s of dead wait before onSuccess fired)
+        // result shape: { error: string|null, order: newOrder|null, invoice: generatedInvoice|null }
+        if (result?.error) {
+          // Surface error to the mutation's onError handler so the user sees it
+          throw new Error(result.error);
+        }
+        if (result?.order) {
+          // Push the new order to Firebase
+          await pushOrder(result.order);
+          // Push the updated quote (now marked as "converted") to Firebase
+          const allOrders = dataService.order.list();
+          const updatedQuote = allOrders.find((o: any) => o.id == input.quoteId);
+          if (updatedQuote) await pushOrder(updatedQuote);
+          // Push the generated invoice to Firebase
+          if (result.invoice) await pushInvoice(result.invoice);
+          // Cloud-first: push stock deductions to Firebase (fire-and-forget)
           pushProducts(dataService.stock.list());
           reloadFromStorage(["sgf_orders", "sgf_products"]);
           window.dispatchEvent(new CustomEvent("firebaseDataReceived", { detail: { type: "orders", count: 1 } }));

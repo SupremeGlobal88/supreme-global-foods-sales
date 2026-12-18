@@ -402,21 +402,23 @@ export async function localLinkHandler(path: string, input: any) {
           throw new Error(result.error);
         }
         if (result?.order) {
-          // Push the new order to Firebase
-          await pushOrder(result.order);
-          // Push the updated quote (now marked as "converted") to Firebase
-          const allOrders = dataService.order.list();
-          const updatedQuote = allOrders.find((o: any) => o.id == quoteId);
-          if (updatedQuote) await pushOrder(updatedQuote);
-          // Push the invoice that was generated during conversion (lookup by orderId)
-          const allInvoices = dataService.invoice.list();
-          const generatedInvoice = allInvoices.find((i: any) => i.orderId == result.order.id);
+          // CAPTURE all related records BEFORE any Firebase push. The first push
+          // fires onValue snapshot handlers that overwrite localStorage mid-sequence —
+          // any lookup done after a push can return a stale/clobbered copy.
+          const convertedQuote = dataService.order.list().find((o: any) => o.id == quoteId) || null;
+          const generatedInvoice = dataService.invoice.list().find((i: any) => i.orderId == result.order.id) || null;
+          const stockSnapshot = dataService.stock.list();
+          // Push the quote FIRST: once it's "converted" in the cloud, a refresh or
+          // another device can never show it as convertible again (no duplicates)
+          if (convertedQuote) await pushOrder(convertedQuote);
           if (generatedInvoice) await pushInvoice(generatedInvoice);
+          await pushOrder(result.order);
           // Cloud-first: push stock deductions to Firebase (fire-and-forget)
-          pushProducts(dataService.stock.list());
-          reloadFromStorage(["sgf_orders", "sgf_products"]);
+          pushProducts(stockSnapshot);
+          reloadFromStorage(["sgf_orders", "sgf_products", "sgf_invoices"]);
           window.dispatchEvent(new CustomEvent("firebaseDataReceived", { detail: { type: "orders", count: 1 } }));
           window.dispatchEvent(new CustomEvent("firebaseDataReceived", { detail: { type: "products", count: 0 } }));
+          window.dispatchEvent(new CustomEvent("firebaseDataReceived", { detail: { type: "invoices", count: 1 } }));
         }
         break;
       }

@@ -11,7 +11,7 @@ import {
 } from "lucide-react";
 
 /**
- * PHASE 3 + CLUSTER 3 — DRIVER DELIVERY VIEW
+ * PHASE 3 + CLUSTER 3/4 — DRIVER DELIVERY VIEW
  * Shown to driver-role users INSTEAD of the orders page:
  *  - TRIP SHEET: all ready orders as sequenced stops (delivery date, then time
  *    placed) — the paperless digital run list. No printouts.
@@ -22,6 +22,9 @@ import {
  *  - driver is part of the office: full invoice pricing is visible per stop.
  *  - ADMIN panel "Today's Deliveries": admin selects the ready orders going
  *    out and generates SGF/RC invoices BEFORE the run (Cluster 3 spec).
+ *  - CLUSTER 4 — COD stops: customer seals the money bag with a 6-digit seal;
+ *    driver enters the seal number + photographs the sealed bag. The office
+ *    (Cash Up page) opens the seal, counts the cash and allocates it.
  *  - confirm writes deliveredAt/deliveredBy/signature/photos/checkIn/issue
  *    onto the order via the SAME cloud path as the tRPC mutations
  *    (localStorage sgf_orders -> pushOrder -> reloadFromStorage -> event).
@@ -161,7 +164,13 @@ export default function DeliveryView() {
   const [checkedIn, setCheckedIn] = useState<{ lat: number; lng: number; at: string; distanceKm: number | null } | null>(null);
   const [issueType, setIssueType] = useState<string>("");
   const [checkedIds, setCheckedIds] = useState<Set<number | string>>(new Set());
+  // CLUSTER 4 — cash-up & seals: customer seals the money bag with a free-typed
+  // 6-digit seal; driver photographs the sealed bag. Admin opens it later.
+  const [sealNumber, setSealNumber] = useState("");
+  const [sealPhoto, setSealPhoto] = useState<string | null>(null);
+  const [sealBusy, setSealBusy] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
+  const sealFileRef = useRef<HTMLInputElement>(null);
 
   // CLUSTER 3 — invoice state per order: refresh invoices on mount + poll,
   // so the Generate Invoice / invoice number chips always reflect the cloud.
@@ -306,12 +315,33 @@ export default function DeliveryView() {
     setNote("");
     setCheckedIn(null);
     setIssueType("");
+    setSealNumber("");
+    setSealPhoto(null);
+  }
+
+  async function handleSealPhoto(file: File | undefined) {
+    if (!file) return;
+    setSealBusy(true);
+    try {
+      setSealPhoto(await compressImage(file));
+    } catch (e: any) {
+      alert("Could not read that photo: " + (e?.message || "unknown error"));
+    } finally {
+      setSealBusy(false);
+      if (sealFileRef.current) sealFileRef.current.value = "";
+    }
   }
 
   /** Confirm delivery: write proof fields + status onto the order and push to
    *  Firebase through the same cloud path as the tRPC mutations. */
   async function confirmDelivery(order: any) {
     if (!signature) { alert("Please get the customer's signature first."); return; }
+    // CLUSTER 4 — COD stops need the sealed-bag proof before confirming
+    const isCodStop = order.paymentTerms === "cod" && order.orderType !== "sample";
+    if (isCodStop) {
+      if (!/^[0-9]{6}$/.test(sealNumber)) { alert("Enter the 6-digit seal number the customer sealed the bag with."); return; }
+      if (!sealPhoto) { alert("Take a photo of the sealed money bag before confirming."); return; }
+    }
     if (!confirm(`Mark ${order.orderNumber} as delivered?`)) return;
     setBusy(true);
     try {
@@ -331,6 +361,10 @@ export default function DeliveryView() {
         // CLUSTER 3 — check-in GEO + issue captured at the door (audit trail)
         deliveryCheckIn: checkedIn || null,
         deliveryIssue: issueType || null,
+        // CLUSTER 4 — sealed money bag (COD): admin opens & counts back at office
+        cashSeal: isCodStop
+          ? { sealNumber, sealPhoto, expected: Number(order.total || 0), at: nowIso, by: user?.name || "", status: "sealed" }
+          : (allOrders[idx].cashSeal || null),
         updatedAt: nowIso,
       };
       localStorage.setItem("sgf_orders", JSON.stringify(allOrders));
@@ -600,6 +634,64 @@ export default function DeliveryView() {
                           <option value="other">Other (describe in note)</option>
                         </select>
                       </div>
+
+                      {/* CLUSTER 4 — COD: sealed money bag proof (customer seals bag) */}
+                      {isCod && !isSample && (
+                        <div className="p-3 rounded-lg space-y-3" style={{ backgroundColor: "rgba(212,168,67,0.05)", border: "1px solid rgba(212,168,67,0.3)" }}>
+                          <div className="text-xs font-body font-semibold flex items-center gap-2" style={{ color: "#D4A843" }}>
+                            <Banknote className="w-3 h-3" /> CASH COLLECTION — seal the money bag
+                          </div>
+                          <div>
+                            <label className="label-text block mb-1.5">Seal number on the bag (6 digits, from the customer)</label>
+                            <input
+                              value={sealNumber}
+                              onChange={(e) => setSealNumber(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                              placeholder="e.g. 452190"
+                              inputMode="numeric"
+                              className="input-field w-full text-center font-mono-data text-lg tracking-widest"
+                            />
+                          </div>
+                          <div>
+                            <label className="label-text block mb-1.5 flex items-center gap-1"><Camera className="w-3 h-3" /> Photo of the sealed bag *</label>
+                            {sealPhoto ? (
+                              <div className="relative inline-block">
+                                <img src={sealPhoto} alt="Sealed money bag" className="rounded-md object-cover" style={{ width: 96, height: 96, border: "1px solid #2A2B2C" }} />
+                                <button
+                                  type="button"
+                                  onClick={() => setSealPhoto(null)}
+                                  className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full flex items-center justify-center cursor-pointer"
+                                  style={{ backgroundColor: "#EF4444", color: "#fff" }}
+                                  title="Retake"
+                                >
+                                  <X className="w-3 h-3" />
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={sealBusy}
+                                onClick={() => sealFileRef.current?.click()}
+                                className="rounded-md flex flex-col items-center justify-center cursor-pointer"
+                                style={{ width: 96, height: 96, border: "2px dashed #2A2B2C", color: "#8A8B8C", opacity: sealBusy ? 0.5 : 1 }}
+                              >
+                                <Camera className="w-5 h-5" />
+                                <span className="text-[10px] mt-1">{sealBusy ? "..." : "Bag photo"}</span>
+                              </button>
+                            )}
+                            <input
+                              ref={sealFileRef}
+                              type="file"
+                              accept="image/*"
+                              capture="environment"
+                              className="hidden"
+                              onChange={(e) => handleSealPhoto(e.target.files?.[0])}
+                            />
+                          </div>
+                          <div className="text-[10px] text-[#8A8B8C] font-body">
+                            The office opens the seal, counts the cash and allocates it to the invoice — the customer gets an automatic receipt.
+                          </div>
+                        </div>
+                      )}
 
                       <div>
                         <label className="label-text block mb-1.5">Delivery Note (optional)</label>

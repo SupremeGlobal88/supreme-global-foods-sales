@@ -37,6 +37,10 @@ const STATUS_LABELS: Record<string, { label: string; color: string }> = {
   converted: { label: "Converted", color: "#D4A843" },
 };
 
+/** GRACE PERIOD for the customer-completeness check: before this date the check
+ *  WARNS but does not block; on/after this date it becomes a hard block. */
+const COMPLETENESS_HARDEN_DATE = "2027-01-06";
+
 /** Dedicated component for Generate Invoice button.
  *  Uses tRPC useQuery with 5s polling so React auto-re-renders
  *  when invoices change from other devices. This guarantees the
@@ -619,7 +623,7 @@ export default function OrdersPage() {
     return { valid: true };
   }
 
-  function canPlaceOrder(): { valid: boolean; error?: string } {
+  function canPlaceOrder(): { valid: boolean; error?: string; warning?: string } {
     const validItems = formData.items.filter((i) => Number(i.stockItemId) > 0 && Number(i.quantity) > 0);
     if (validItems.length === 0) return { valid: false, error: "Add at least one item" };
     if (Number(formData.customerId) === 0) return { valid: false, error: "Select a customer" };
@@ -647,9 +651,10 @@ export default function OrdersPage() {
     // CUSTOMER ACCOUNT CHECK: validate active status, credit limit, COD overdue
     const customer = (customers || []).find((c) => String(c.id) === String(formData.customerId));
     if (customer) {
-      // CUSTOMER COMPLETENESS BLOCK: cannot place order until customer record is complete.
-      // Applies to ALL order types (regular, sample, quote) so the office always has
-      // a cell number, delivery address, email and VAT status before any commitment is made.
+      // CUSTOMER COMPLETENESS CHECK: until COMPLETENESS_HARDEN_DATE this only WARNS
+      // (grace period so reps can keep trading while records are cleaned up); on/after
+      // that date it becomes a hard block. Applies to ALL order types so the office
+      // always has a cell number, delivery address, email and VAT status on file.
       // Only Super Admin can override (same pattern as other account checks).
       const missing: string[] = [];
       if (!customer.phone || !String(customer.phone).trim()) missing.push("Cell phone number");
@@ -660,7 +665,12 @@ export default function OrdersPage() {
       const notVatRegisteredTicked = (customer as any).notVatRegistered === true;
       if (!hasVatNumber && !vatExemptTicked && !notVatRegisteredTicked) missing.push("VAT number (or tick 'No VAT number' / 'Not VAT registered with SARS' on the Customer page)");
       if (missing.length > 0 && !(isSuperAdmin && adminOverride)) {
-        return { valid: false, error: `CUSTOMER RECORD INCOMPLETE — update the Customer page first:\n${missing.map((m) => "  • " + m).join("\n")}\n\nOnly Super Admin can override this block.` };
+        const hardBlockActive = new Date() >= new Date(COMPLETENESS_HARDEN_DATE + "T00:00:00");
+        if (hardBlockActive) {
+          return { valid: false, error: `CUSTOMER RECORD INCOMPLETE — update the Customer page first:\n${missing.map((m) => "  • " + m).join("\n")}\n\nOnly Super Admin can override this block.` };
+        }
+        // GRACE PERIOD (until COMPLETENESS_HARDEN_DATE): warn but allow the order
+        return { valid: true, warning: `CUSTOMER RECORD INCOMPLETE — order allowed during the grace period (hard block from ${new Date(COMPLETENESS_HARDEN_DATE + "T00:00:00").toLocaleDateString("en-ZA")}):\n${missing.map((m) => "  • " + m).join("\n")}\n\nPlease update the Customer page.` };
       }
       // Delivery date is required for all order types (orders, samples, quotes)
       if (!formData.deliveryDate) {
@@ -1863,6 +1873,10 @@ export default function OrdersPage() {
 
               {!orderCheck.valid && formData.items.length > 0 && (
                 <div className="p-3 rounded-lg text-sm" style={{ backgroundColor: "rgba(239, 68, 68, 0.08)", border: "1px solid rgba(239, 68, 68, 0.2)", color: "#EF4444" }}><AlertTriangle className="w-4 h-4 inline mr-2" />{orderCheck.error}</div>
+              )}
+
+              {(orderCheck as any).warning && formData.items.length > 0 && (
+                <div className="p-3 rounded-lg text-sm" style={{ backgroundColor: "rgba(245, 158, 11, 0.08)", border: "1px solid rgba(245, 158, 11, 0.3)", color: "#F59E0B", whiteSpace: "pre-line" }}><AlertTriangle className="w-4 h-4 inline mr-2" />{(orderCheck as any).warning}</div>
               )}
 
               {/* Admin Override — below-corporate pricing or customer blocking */}

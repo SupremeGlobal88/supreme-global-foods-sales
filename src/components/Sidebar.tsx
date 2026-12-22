@@ -103,6 +103,10 @@ export default function Sidebar({ isMobile, isOpen, onClose }: SidebarProps) {
               <LogOut className="w-4 h-4 text-[#8A8B8C] hover:text-[#EF4444]" />
             </button>
           </div>
+          {/* VERSION BADGE — always visible so any screenshot shows which build is loaded */}
+          <div className="mt-1 text-center font-mono-data" style={{ fontSize: 9, color: "#5A5B5C", letterSpacing: "0.05em" }}>
+            {(window as any).SGF_APP_VERSION || "dev"}
+          </div>
         </div>
       </aside>
     );
@@ -122,7 +126,7 @@ export default function Sidebar({ isMobile, isOpen, onClose }: SidebarProps) {
     >
       {/* Header */}
       <div className="flex items-center justify-between px-4 border-b border-[#222324]" style={{ height: 56 }}>
-        <div className="flex items-center gap-2">
+        <div classNameName="flex items-center gap-2">
           <Globe className="w-6 h-6" style={{ color: "#D4A843" }} />
           <div>
             <div className="font-display font-semibold text-white text-sm">Supreme</div>
@@ -171,6 +175,10 @@ export default function Sidebar({ isMobile, isOpen, onClose }: SidebarProps) {
           <button onClick={() => { logout(); onClose(); }} className="p-1.5 rounded-md hover:bg-[#222324] cursor-pointer">
             <LogOut className="w-4 h-4 text-[#8A8B8C] hover:text-[#EF4444]" />
           </button>
+        </div>
+        {/* VERSION BADGE — always visible so any screenshot shows which build is loaded */}
+        <div className="mt-2 text-center font-mono-data" style={{ fontSize: 9, color: "#5A5B5C", letterSpacing: "0.05em" }}>
+          {(window as any).SGF_APP_VERSION || "dev"}
         </div>
       </div>
     </aside>

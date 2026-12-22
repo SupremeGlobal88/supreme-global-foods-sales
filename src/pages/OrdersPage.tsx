@@ -301,7 +301,7 @@ export default function OrdersPage() {
     customerId: 0, orderType: "regular" as "regular" | "sample" | "quote",
     paymentTerms: "cod" as "cod" | "7_days" | "14_days" | "30_days",
     priceTier: "wholesale" as "corporate" | "bulk" | "wholesale" | "retail",
-    deliveryAddress: "", notes: "",
+    deliveryAddress: "", deliveryDate: "", notes: "",
     items: [] as { stockItemId: number; quantity: number; unitPrice?: number }[],
   });
   const [customerSearch, setCustomerSearch] = useState("");
@@ -486,7 +486,7 @@ export default function OrdersPage() {
   }, [orders]);
 
   function resetForm() {
-    setFormData({ customerId: 0, orderType: "regular", paymentTerms: "cod", priceTier: "wholesale", deliveryAddress: "", notes: "", items: [] });
+    setFormData({ customerId: 0, orderType: "regular", paymentTerms: "cod", priceTier: "wholesale", deliveryAddress: "", deliveryDate: "", notes: "", items: [] });
     setCustomerSearch("");
     setShowCustomerDropdown(false);
     setAdminOverride(false);
@@ -647,6 +647,25 @@ export default function OrdersPage() {
     // CUSTOMER ACCOUNT CHECK: validate active status, credit limit, COD overdue
     const customer = (customers || []).find((c) => String(c.id) === String(formData.customerId));
     if (customer) {
+      // CUSTOMER COMPLETENESS BLOCK: cannot place order until customer record is complete.
+      // Applies to ALL order types (regular, sample, quote) so the office always has
+      // a cell number, delivery address, email and VAT status before any commitment is made.
+      // Only Super Admin can override (same pattern as other account checks).
+      const missing: string[] = [];
+      if (!customer.phone || !String(customer.phone).trim()) missing.push("Cell phone number");
+      if (!customer.physicalAddress || !String(customer.physicalAddress).trim()) missing.push("Delivery address");
+      if (!customer.email || !String(customer.email).trim()) missing.push("Email address");
+      const hasVatNumber = customer.vatNumber && String(customer.vatNumber).trim();
+      const vatExemptTicked = customer.vatExempt === true;
+      const notVatRegisteredTicked = (customer as any).notVatRegistered === true;
+      if (!hasVatNumber && !vatExemptTicked && !notVatRegisteredTicked) missing.push("VAT number (or tick 'No VAT number' / 'Not VAT registered with SARS' on the Customer page)");
+      if (missing.length > 0 && !(isSuperAdmin && adminOverride)) {
+        return { valid: false, error: `CUSTOMER RECORD INCOMPLETE — update the Customer page first:\n${missing.map((m) => "  • " + m).join("\n")}\n\nOnly Super Admin can override this block.` };
+      }
+      // Delivery date is required for all order types (orders, samples, quotes)
+      if (!formData.deliveryDate) {
+        return { valid: false, error: "Please select a Delivery Date for this order." };
+      }
       // Check inactive
       if (customer.isActive === false && !(isSuperAdmin && adminOverride)) {
         return { valid: false, error: `Customer account is INACTIVE. Only Super Admin can place orders for inactive customers.` };
@@ -814,6 +833,7 @@ export default function OrdersPage() {
       paymentTerms: formData.paymentTerms,
       priceTier: formData.priceTier,
       deliveryAddress: formData.deliveryAddress,
+      deliveryDate: formData.deliveryDate || null,
       notes: formData.notes,
       items: validItems.map((item) => ({
         stockItemId: Number(item.stockItemId) || 0,
@@ -853,7 +873,7 @@ export default function OrdersPage() {
     setFormData({
       customerId: order.customerId, orderType: order.orderType || "regular",
       paymentTerms: order.paymentTerms || "cod", priceTier: order.priceTier || "wholesale",
-      deliveryAddress: order.deliveryAddress || "", notes: order.notes || "",
+      deliveryAddress: order.deliveryAddress || "", deliveryDate: order.deliveryDate || "", notes: order.notes || "",
       items: (order.items || []).map((it: any) => ({ stockItemId: it.stockItemId, quantity: it.quantity, unitPrice: it.unitPrice, unit: it.unit || "each", conversion: it.conversion || 1, unitLabel: it.unitLabel || "Each" })),
     });
     // Pre-fill customer search with existing customer name so field is not blank
@@ -1175,6 +1195,18 @@ export default function OrdersPage() {
     })
     .sort((a: any, b: any) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
   const orderCheck = editingOrder && isAdmin ? canEditOrderBasic() : canPlaceOrder();
+
+  // PICKER ROLE: pricing is hidden from pickers (factory staff). Until the Phase 2
+  // digital picking view exists, show them a placeholder instead of the orders page
+  // so no financial data leaks to the factory floor.
+  if (user?.role === "picker") {
+    return (
+      <div className="flex flex-col items-center justify-center min-h-[60vh] text-center">
+        <h2 className="font-display font-semibold text-white text-xl mb-2">Picking View</h2>
+        <p className="text-[#8A8B8C] font-body text-sm">The electronic picking view arrives in Phase 2 of the enhancements.</p>
+      </div>
+    );
+  }
 
   // Warning banner: show open orders for the selected customer
   const customerOpenOrders = useMemo(() => {
@@ -1821,6 +1853,11 @@ export default function OrdersPage() {
               <div>
                 <label className="label-text block mb-1.5">Delivery Address</label>
                 <textarea value={formData.deliveryAddress} onChange={(e) => setFormData({ ...formData, deliveryAddress: e.target.value })} className="input-field" rows={2} />
+              </div>
+              <div>
+                <label className="label-text block mb-1.5">Delivery Date *</label>
+                <input type="date" value={formData.deliveryDate} onChange={(e) => setFormData({ ...formData, deliveryDate: e.target.value })} className="input-field" min={new Date().toISOString().slice(0, 10)} />
+                <div style={{ fontSize: 11, color: "#8A8B8C", marginTop: 4 }}>Select the date the order must be delivered to the customer</div>
               </div>
               <div><label className="label-text block mb-1.5">Notes</label><textarea value={formData.notes} onChange={(e) => setFormData({ ...formData, notes: e.target.value })} className="input-field" rows={2} /></div>
 

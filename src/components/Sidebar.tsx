@@ -126,7 +126,7 @@ export default function Sidebar({ isMobile, isOpen, onClose }: SidebarProps) {
     >
       {/* Header */}
       <div className="flex items-center justify-between px-4 border-b border-[#222324]" style={{ height: 56 }}>
-        <div classNameName="flex items-center gap-2">
+        <div className="flex items-center gap-2">
           <Globe className="w-6 h-6" style={{ color: "#D4A843" }} />
           <div>
             <div className="font-display font-semibold text-white text-sm">Supreme</div>

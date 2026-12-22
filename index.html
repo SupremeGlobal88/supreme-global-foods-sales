@@ -3,33 +3,30 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+    <meta name="theme-color" content="#0A0A0B" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <title>Supreme Sales Command</title>
+    <script>window.SGF_APP_VERSION="2.11.0-dec23-cluster-spine";</script>
+    <!-- Force fresh assets on every deploy — prevents stale bundles after a Cloudflare build -->
+    <meta http-equiv="Cache-Control" content="no-store, no-cache, must-revalidate, max-age=0" />
     <meta http-equiv="Pragma" content="no-cache" />
     <meta http-equiv="Expires" content="0" />
-    <title>Supreme Sales Command</title>
-    <!-- HARD-CODED VERSION: Increment this on every critical deploy to force cache bust -->
-    <script>window.SGF_APP_VERSION="2.10.0-dec23-cashup-seals";</script>
-    <!-- Cache-bust: if loaded JS references old patterns, force reload -->
     <script>
-      (function(){
+      (function () {
+        var v = window.SGF_APP_VERSION;
         try {
-          var APP_VERSION = window.SGF_APP_VERSION;
-          var lastVer = localStorage.getItem("sgf_app_version");
-          if (lastVer && lastVer !== APP_VERSION) {
-            console.log("[CacheBust] Version changed from " + lastVer + " to " + APP_VERSION + " — clearing cache");
-            localStorage.setItem("sgf_app_version", APP_VERSION);
-            if (navigator.serviceWorker && navigator.serviceWorker.controller) {
-              navigator.serviceWorker.controller.postMessage({action:"skipWaiting"});
-            }
-            // Only reload once per version change
-            if (!sessionStorage.getItem("sgf_reloaded_" + APP_VERSION)) {
-              sessionStorage.setItem("sgf_reloaded_" + APP_VERSION, "1");
+          var prev = localStorage.getItem("SGF_APP_VERSION_SEEN");
+          if (prev && prev !== v) {
+            // New build detected — bust caches and reload exactly once
+            if (!sessionStorage.getItem("SGF_RELOADED_" + v)) {
+              sessionStorage.setItem("SGF_RELOADED_" + v, "1");
               window.location.reload(true);
+              return;
             }
-          } else {
-            localStorage.setItem("sgf_app_version", APP_VERSION);
           }
-        } catch(e) { console.error("[CacheBust]", e); }
+          localStorage.setItem("SGF_APP_VERSION_SEEN", v);
+        } catch (e) {}
       })();
     </script>
   </head>

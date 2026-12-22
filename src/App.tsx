@@ -12,7 +12,7 @@ import Layout from "./components/Layout";
 import Dashboard from "./pages/Dashboard";
 import StockPage from "./pages/StockPage";
 import CustomersPage from "./pages/CustomersPage";
-import OrdersPage from "./pages/OrdersPage";
+import OrdersHub from "./pages/OrdersHub";
 import InvoicesPage from "./pages/InvoicesPage";
 import StatementPage from "./pages/StatementPage";
 import AppointmentsPage from "./pages/AppointmentsPage";
@@ -241,7 +241,7 @@ export default function App() {
         <Route path="stock" element={<StockPage />} />
         <Route path="customers" element={<CustomersPage />} />
         <Route path="customer/:id" element={<CustomerDetailPage />} />
-        <Route path="orders" element={<OrdersPage />} />
+        <Route path="orders" element={<OrdersHub />} />
         <Route path="invoices" element={<RoleGuard><InvoicesPage /></RoleGuard>} />
         <Route path="statement/:customerId" element={<RoleGuard><StatementPage /></RoleGuard>} />
         <Route path="appointments" element={<AppointmentsPage />} />
@@ -256,7 +256,7 @@ export default function App() {
         <Route path="sales-report" element={<SalesReportPage />} />
         <Route path="customer-balances" element={<CustomerBalanceReportPage />} />
         <Route path="sales-rep-reports" element={<RoleGuard><SalesRepReportsPage /></RoleGuard>} />
-        <Route path="corporate-customers" element={<RoleGuard><CorporateCustomersPage /></RoleGuard>} />
+        <Route path="corporate-customers" element={<CorporateCustomersPage />} />
         <Route path="purchase-orders" element={<RoleGuard><PurchaseOrdersPage /></RoleGuard>} />
         <Route path="purchase-order/:id" element={<RoleGuard><PurchaseOrderDetailPage /></RoleGuard>} />
         <Route path="packing-list/:id" element={<RoleGuard><PackingListPage /></RoleGuard>} />

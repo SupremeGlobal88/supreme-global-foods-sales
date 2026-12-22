@@ -171,7 +171,7 @@ export default function DeliveryView() {
   const sealFileRef = useRef<HTMLInputElement>(null);
 
   // CLUSTER 3 — invoice state per order: refresh invoices on mount + poll,
-  // so the invoice number chips always reflect the cloud.
+  // so the Generate Invoice / invoice number chips always reflect the cloud.
   const { data: invoices } = trpc.invoice.list.useQuery(undefined, {
     refetchInterval: 5000,
     refetchOnMount: "always",
@@ -441,7 +441,7 @@ export default function DeliveryView() {
                   <span className="flex items-center gap-1"><Calendar className="w-3 h-3" /> {new Date(order.deliveryDate + "T00:00:00").toLocaleDateString("en-ZA")}</span>
                 )}
                 {(order.deliveryAddress || customer?.physicalAddress) && (
-                  <span className="flex items-center gap-1 min-w-0"><MapPin className="w-3 h-3 flex-shrink-0" /><span className="truncate">{order.deliveryAddress || customer?.physicalAddress}</span></span>
+                  <span className="flex items-center gap-1 min-w-0"><MapPin className="w-3 h-3 flex-shrink-0" /><span class="truncate">{order.deliveryAddress || customer?.physicalAddress}</span></span>
                 )}
                 {customer?.phone && (
                   <a href={`tel:${String(customer.phone).replace(/\s+/g, "")}`} className="flex items-center gap-1" style={{ color: "#4ADE80" }}>

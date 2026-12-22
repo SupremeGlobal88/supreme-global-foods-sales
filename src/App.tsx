@@ -256,7 +256,7 @@ export default function App() {
         <Route path="sales-report" element={<SalesReportPage />} />
         <Route path="customer-balances" element={<CustomerBalanceReportPage />} />
         <Route path="sales-rep-reports" element={<RoleGuard><SalesRepReportsPage /></RoleGuard>} />
-        <Route path="corporate-customers" element={<CorporateCustomersPage />} />
+        <Route path="corporate-customers" element={<RoleGuard><CorporateCustomersPage /></RoleGuard>} />
         <Route path="purchase-orders" element={<RoleGuard><PurchaseOrdersPage /></RoleGuard>} />
         <Route path="purchase-order/:id" element={<RoleGuard><PurchaseOrderDetailPage /></RoleGuard>} />
         <Route path="packing-list/:id" element={<RoleGuard><PackingListPage /></RoleGuard>} />

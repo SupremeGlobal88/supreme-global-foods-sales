@@ -25,6 +25,7 @@ const ROUTE_PERMISSIONS: Record<string, UserRole[]> = {
   "/appointments":  ["sales_rep", "sales_manager", "admin", "super_admin"],
   "/sales-reps":    ["sales_manager", "admin", "super_admin"],
   "/collections":   ["admin", "super_admin"],
+  "/cashup":        ["admin", "super_admin"],
   "/follow-ups":    ["sales_rep", "sales_manager", "admin", "super_admin"],
   "/sample-reports":["sales_rep", "sales_manager", "admin", "super_admin"],
   "/settings":      ["admin", "super_admin"],
@@ -37,110 +38,50 @@ const ROUTE_PERMISSIONS: Record<string, UserRole[]> = {
   "/sales-rep-reports": ["sales_rep", "sales_manager", "admin", "super_admin"],
   "/sales-report": ["sales_rep", "sales_manager", "admin", "super_admin"],
   "/customer-balances": ["admin", "super_admin"],
+  "/sales-reps-old": ["admin", "super_admin"],
   "/corporate-customers": ["admin", "super_admin"],
   "/purchase-orders": ["admin", "super_admin"],
   "/purchase-order/:id": ["admin", "super_admin"],
   "/packing-list/:id": ["admin", "super_admin"],
+  "/customer-balances-old": ["admin", "super_admin"],
+  "/follow-up-actions": ["sales_rep", "sales_manager", "admin", "super_admin"],
+  "/system-logs": ["super_admin"],
 };
 
-/** Page-level action permissions */
-const ACTION_PERMISSIONS = {
-  // Stock
-  stockView:     ["sales_rep", "sales_manager", "admin", "super_admin"],
-  stockEdit:     ["admin", "super_admin"],
-  stockUpload:   ["admin", "super_admin"],
-
-  // Customers
-  customerViewOwn: ["sales_rep", "sales_manager", "admin", "super_admin"],
-  customerViewAll: ["sales_manager", "admin", "super_admin"],
-  customerEdit:    ["admin", "super_admin"],
-  customerDelete:  ["admin", "super_admin"],
-  customerImport:  ["admin", "super_admin"],
-
-  // Orders
-  orderPlace:     ["sales_rep", "sales_manager", "admin", "super_admin"],
-  orderEditOwn:   ["sales_rep", "sales_manager", "admin", "super_admin"],
-  orderEditAll:   ["admin", "super_admin"],
-  orderStatusFlow:["admin", "super_admin"], // Mark Picking/Ready/Delivered
-  orderCancel:    ["admin", "super_admin"],
-
-  // Invoices
-  invoiceView:    ["sales_manager", "admin", "super_admin"],
-  invoicePrint:   ["sales_manager", "admin", "super_admin"],
-  invoiceEmail:   ["sales_manager", "admin", "super_admin"],
-  invoicePayment: ["admin", "super_admin"],
-  invoiceEditPay: ["admin", "super_admin"],
-
-  // Collections
-  collectionsView:   ["admin", "super_admin"],
-  collectionsAction: ["admin", "super_admin"],
-
-  // Settings
-  settingsView:      ["admin", "super_admin"],
-  settingsCloudSync: ["super_admin"],
-
-  // Users
-  userManage:        ["super_admin"],
-} as const;
-
+/** Resolve the six-tier role for the current user */
 export function useRole() {
   const { user } = useAuth();
-  const role = (user?.role as UserRole) || "sales_rep";
-
-  /** Check if current user has a specific role or higher */
-  const isRole = (r: UserRole) => {
-    if (role === "super_admin") return true; // super_admin can do everything
-    if (role === "admin") return r !== "super_admin"; // admin covers sales_manager + sales_rep
-    if (role === "sales_manager") return r === "sales_manager" || r === "sales_rep";
-    return r === "sales_rep";
-  };
+  const role: UserRole = (user?.role as UserRole) || "sales_rep";
 
   const isSalesRep = role === "sales_rep";
   const isSalesManager = role === "sales_manager";
-  const isAdmin = role === "admin" || role === "super_admin";
+  const isPicker = role === "picker";
+  const isDriver = role === "driver";
+  const isAdmin = role === "admin";
   const isSuperAdmin = role === "super_admin";
-  /** View-only access to ALL team data (not edit rights) — admin or sales manager */
-  const canViewAll = isAdmin || isSalesManager;
 
-  /** Check if current user can access a route */
-  const canAccess = (path: string) => {
-    // Exact match first
-    const allowed = ROUTE_PERMISSIONS[path];
-    if (allowed) return allowed.includes(role);
-    // Handle dynamic routes like /statement/:customerId
-    for (const route of Object.keys(ROUTE_PERMISSIONS)) {
-      if (route.includes(":")) {
-        const regex = new RegExp("^" + route.replace(/:[^/]+/g, "[^/]+") + "$");
-        if (regex.test(path)) {
-          return ROUTE_PERMISSIONS[route].includes(role);
-        }
+  /** Check if current role can access a given route path */
+  const canAccess = (path: string): boolean => {
+    if (isSuperAdmin) return true;
+    // Match exact or pattern routes (e.g. "/customer/:id" or "/statement/:customerId")
+    for (const [route, roles] of Object.entries(ROUTE_PERMISSIONS)) {
+      const routeRegex = new RegExp("^" + route.replace(/:[^/]+/g, "[^/]+") + "$");
+      if (routeRegex.test(path)) {
+        return roles.includes(role);
       }
     }
-    return false;
-  };
-
-  /** Check if current user has a specific action permission */
-  const can = (action: keyof typeof ACTION_PERMISSIONS) => {
-    const allowed = ACTION_PERMISSIONS[action];
-    if (!allowed) return false;
-    return allowed.includes(role);
-  };
-
-  /** Filter navigation items by role */
-  const filterNav = (items: Array<{ path: string; label: string; icon: any }>) => {
-    return items.filter((item) => canAccess(item.path));
+    // Default: allow if not restricted
+    return true;
   };
 
   return {
     role,
     isSalesRep,
     isSalesManager,
+    isPicker,
+    isDriver,
     isAdmin,
     isSuperAdmin,
-    canViewAll,
-    isRole,
     canAccess,
-    can,
-    filterNav,
   };
 }

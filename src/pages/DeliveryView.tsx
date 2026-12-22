@@ -1,26 +1,30 @@
 import { useState, useRef, useEffect } from "react";
 import { trpc } from "@/providers/trpc";
 import { useAuth } from "@/hooks/useAuth";
+import { useRole } from "@/hooks/useRole";
 import { reloadFromStorage, generateInvoiceForOrder, dataService } from "@/lib/dataService";
 import { pushOrder } from "@/lib/firebaseSync";
 import {
   Truck, CheckCircle, MapPin, Phone, Camera, X, PenLine,
-  Calendar, Banknote, Package, FlaskConical, FileText, Printer,
+  Calendar, Banknote, Package, FlaskConical, FileText, Navigation,
+  LocateFixed, AlertTriangle, UserCheck,
 } from "lucide-react";
 
 /**
- * PHASE 3 — DRIVER DELIVERY VIEW
+ * PHASE 3 + CLUSTER 3 — DRIVER DELIVERY VIEW
  * Shown to driver-role users INSTEAD of the orders page:
- *  - lists only orders in "ready" status, soonest delivery date first
- *  - customer signs on screen (signature pad) as proof of delivery
- *  - driver can attach up to 3 delivery photos (compressed before storing)
- *  - confirm writes deliveredAt/deliveredBy/signature/photos onto the order and
- *    flips status to "delivered" through the SAME cloud path the tRPC mutations
- *    use (localStorage sgf_orders -> pushOrder -> reloadFromStorage -> event)
- * Pricing is hidden EXCEPT the COD collection amount when paymentTerms === "cod",
- * because the driver physically needs to collect that cash.
- * CLUSTER 3: trip sheet printout (all ready orders, grouped by delivery date)
- * and driver-tap invoice generation on delivery day.
+ *  - TRIP SHEET: all ready orders as sequenced stops (delivery date, then time
+ *    placed) — the paperless digital run list. No printouts.
+ *  - per stop: Navigate (Google Maps, no API key), CHECK-IN with GPS capture
+ *    (lat/lng + distance from saved address) BEFORE the signature opens,
+ *    NO-SKIP rule (stop N unlocks only after N-1 is confirmed),
+ *    issue recording at the door, then signature pad + photos + confirm.
+ *  - driver is part of the office: full invoice pricing is visible per stop.
+ *  - ADMIN panel "Today's Deliveries": admin selects the ready orders going
+ *    out and generates SGF/RC invoices BEFORE the run (Cluster 3 spec).
+ *  - confirm writes deliveredAt/deliveredBy/signature/photos/checkIn/issue
+ *    onto the order via the SAME cloud path as the tRPC mutations
+ *    (localStorage sgf_orders -> pushOrder -> reloadFromStorage -> event).
  */
 
 const MAX_PHOTOS = 3;
@@ -143,6 +147,7 @@ function SignaturePad({ onChange }: { onChange: (dataUrl: string | null) => void
 
 export default function DeliveryView() {
   const { user } = useAuth();
+  const { isAdmin } = useRole();
   const utils = trpc.useUtils();
 
   const [activeId, setActiveId] = useState<number | string | null>(null);
@@ -152,6 +157,10 @@ export default function DeliveryView() {
   const [photoBusy, setPhotoBusy] = useState(false);
   const [busy, setBusy] = useState(false);
   const [invBusy, setInvBusy] = useState(false);
+  const [geoBusy, setGeoBusy] = useState(false);
+  const [checkedIn, setCheckedIn] = useState<{ lat: number; lng: number; at: string; distanceKm: number | null } | null>(null);
+  const [issueType, setIssueType] = useState<string>("");
+  const [checkedIds, setCheckedIds] = useState<Set<number | string>>(new Set());
   const fileRef = useRef<HTMLInputElement>(null);
 
   // CLUSTER 3 — invoice state per order: refresh invoices on mount + poll,
@@ -163,36 +172,85 @@ export default function DeliveryView() {
   const invoiceFor = (orderId: any) =>
     (invoices || []).find((i: any) => i.orderId == orderId && (i.invoiceNumber?.startsWith("SGF") || i.invoiceNumber?.startsWith("RC")));
 
-  // CLUSTER 3 — driver taps to generate the invoice ON delivery day.
-  // Mirrors GenerateInvoiceButton in OrdersPage: generate -> push invoice AND
-  // order to Firebase -> refetch so the chip updates on all devices.
-  async function generateInvoice(order: any) {
-    if (invBusy) return;
+  // CLUSTER 3 — ADMIN's "Today's Deliveries" flow: admin (or super admin)
+  // selects today's ready orders and generates SGF/RC invoices BEFORE the run.
+  // Then the driver works the trip sheet. Same generate + Firebase push
+  // pattern as GenerateInvoiceButton in OrdersPage.
+  async function generateInvoicesBulk() {
+    const targets = readyOrders.filter((o: any) => checkedIds.has(o.id) && !invoiceFor(o.id));
+    if (targets.length === 0) { alert("Select at least one order without an invoice."); return; }
+    if (!confirm(`Generate invoices for ${targets.length} order(s)?`)) return;
     setInvBusy(true);
-    try {
-      reloadFromStorage();
-      const invNum = generateInvoiceForOrder(order.id);
-      if (invNum) {
-        try {
+    let created = 0;
+    const { pushInvoice } = await import("@/lib/firebaseSync");
+    for (const o of targets) {
+      try {
+        reloadFromStorage();
+        const invNum = generateInvoiceForOrder(o.id);
+        if (invNum) {
           const allInv = dataService.invoice.list();
-          const newInv = allInv.find((i: any) => i.orderId == order.id && i.invoiceNumber === invNum);
+          const newInv = allInv.find((i: any) => i.orderId == o.id && i.invoiceNumber === invNum);
           const allOrd = dataService.order.list();
-          const updatedOrd = allOrd.find((o: any) => o.id == order.id);
-          const { pushInvoice } = await import("@/lib/firebaseSync");
+          const updatedOrd = allOrd.find((ord: any) => ord.id == o.id);
           if (newInv) await pushInvoice(newInv);
           if (updatedOrd) await pushOrder(updatedOrd);
-        } catch (e: any) {
-          console.warn("[DeliveryView] Firebase push:", e?.message);
+          created++;
         }
-        await utils.invoice.list.refetch();
-        reloadFromStorage();
-        alert("Invoice " + invNum + " created and synced!");
-      } else {
-        alert("Invoice generation is busy. Please wait and try again.");
+      } catch (e: any) {
+        console.warn("[DeliveryView] bulk invoice:", e?.message);
       }
-    } finally {
-      setInvBusy(false);
     }
+    await utils.invoice.list.refetch();
+    reloadFromStorage();
+    setInvBusy(false);
+    alert(created > 0 ? `${created} invoice(s) generated and synced.` : "No invoices could be generated — they may already exist.");
+  }
+
+  function toggleChecked(id: number | string) {
+    setCheckedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id); else next.add(id);
+      return next;
+    });
+  }
+
+  // CLUSTER 3 — DRIVER CHECK-IN: capture GEO location at the customer's shop
+  // BEFORE the order opens for signature. Records the GPS point and shows the
+  // distance from the customer's saved address for the audit trail.
+  function driverCheckIn(order: any, customer: any) {
+    if (!navigator.geolocation) { alert("GPS is not available on this device."); return; }
+    setGeoBusy(true);
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        const lat = pos.coords.latitude;
+        const lng = pos.coords.longitude;
+        let distanceKm: number | null = null;
+        const custLat = Number(customer?.latitude);
+        const custLng = Number(customer?.longitude);
+        if (Number.isFinite(custLat) && Number.isFinite(custLng) && custLat !== 0 && custLng !== 0) {
+          // Haversine distance in km
+          const R = 6371;
+          const dLat = ((custLat - lat) * Math.PI) / 180;
+          const dLng = ((custLng - lng) * Math.PI) / 180;
+          const a = Math.sin(dLat / 2) ** 2 + Math.cos((lat * Math.PI) / 180) * Math.cos((custLat * Math.PI) / 180) * Math.sin(dLng / 2) ** 2;
+          distanceKm = R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+        }
+        setCheckedIn({ lat, lng, at: new Date().toISOString(), distanceKm });
+        setGeoBusy(false);
+      },
+      (err) => { setGeoBusy(false); alert("Could not get GPS: " + (err?.message || "unknown error")); },
+      { enableHighAccuracy: true, timeout: 10000, maximumAge: 60000 }
+    );
+  }
+
+  // CLUSTER 3 — per-stop navigation: open Google Maps with the delivery address.
+  // No API key needed — the maps app handles it.
+  function navigateTo(customer: any, order: any) {
+    const addr = order?.deliveryAddress || customer?.physicalAddress || customer?.city;
+    const name = customer?.name || order?.customerName || "";
+    if (!addr) { alert("No delivery address on record for this stop."); return; }
+    const q = encodeURIComponent(`${name} ${addr} South Africa`);
+    window.open(`https://www.google.com/maps/search/?api=1&query=${q}`, "_blank");
   }
 
   const { data: orders } = trpc.order.list.useQuery(undefined, {
@@ -226,78 +284,6 @@ export default function DeliveryView() {
     return (customers || []).find((c: any) => c.id == order.customerId);
   }
 
-  /** CLUSTER 3 — print the trip sheet: ALL ready orders, grouped by delivery
-   *  date, each with the COD amount to collect. Driver signs at the bottom. */
-  function printTripSheet() {
-    if (readyOrders.length === 0) { alert("No orders are Ready for Delivery right now."); return; }
-    const groups: Record<string, any[]> = {};
-    for (const o of readyOrders) {
-      const key = o.deliveryDate || "9999-12-31";
-      (groups[key] = groups[key] || []).push(o);
-    }
-    const dates = Object.keys(groups).sort();
-    const printDate = new Date().toLocaleString("en-ZA", { dateStyle: "medium", timeStyle: "short" });
-    const w = window.open("", "_blank");
-    if (!w) return;
-    w.document.write(`
-<html><head><title>Trip Sheet - ${printDate}</title>
-<style>
-  @page { size: A4; margin: 10mm; }
-  @media print { body { padding: 0; } }
-  body { font-family: Arial, sans-serif; padding: 20px; max-width: 800px; margin: 0 auto; color: #333; }
-  .doc-title { text-align: center; color: #B8860B; font-size: 22px; font-weight: bold; letter-spacing: 2px; margin: 10px 0 4px; }
-  .doc-sub { text-align: center; font-size: 11px; color: #888; margin-bottom: 14px; }
-  .date-head { font-size: 12px; font-weight: bold; color: #B8860B; text-transform: uppercase; letter-spacing: 1px; border-bottom: 2px solid #B8860B; padding-bottom: 3px; margin: 16px 0 6px; }
-  table { width: 100%; border-collapse: collapse; margin-top: 6px; }
-  th { background: #B8860B; color: white; padding: 7px 8px; text-align: left; font-size: 10px; text-transform: uppercase; letter-spacing: 1px; }
-  td { padding: 7px 8px; border-bottom: 1px solid #e0e0e0; font-size: 11px; vertical-align: top; }
-  .cod { color: #B8860B; font-weight: bold; white-space: nowrap; }
-  .sign { margin-top: 40px; display: grid; grid-template-columns: 1fr 1fr; gap: 40px; page-break-inside: avoid; }
-  .sig-line { border-bottom: 1px solid #333; height: 40px; }
-  .sig-label { font-size: 11px; color: #666; margin-top: 6px; }
-  .tot { margin-top: 8px; text-align: right; font-size: 11px; color: #666; }
-  .tot b { color: #B8860B; font-size: 13px; }
-</style></head><body>
-  <div class="doc-title">DELIVERY TRIP SHEET</div>
-  <div class="doc-sub">Supreme Global Foods &middot; Printed: ${printDate} &middot; ${readyOrders.length} order(s) &middot; ${dates.length} delivery date(s)</div>
-  ${dates.map((d) => {
-    const orders = groups[d];
-    const dateLabel = d === "9999-12-31" ? "No delivery date set" : new Date(d + "T00:00:00").toLocaleDateString("en-ZA", { weekday: "long", day: "numeric", month: "long", year: "numeric" });
-    const codTotal = orders.reduce((s: number, o: any) => s + (o.paymentTerms === "cod" && o.orderType !== "sample" ? Number(o.total || 0) : 0), 0);
-    return `
-    <div class="date-head">${dateLabel} (${orders.length} order${orders.length > 1 ? "s" : ""})</div>
-    <table>
-      <thead><tr><th>Order #</th><th>Customer</th><th>Address</th><th>Phone</th><th>Items</th><th style="text-align:right;">COD to Collect</th></tr></thead>
-      <tbody>
-        ${orders.map((o: any) => {
-          const c = getCustomer(o);
-          const isSample = o.orderType === "sample";
-          const isCod = o.paymentTerms === "cod" && !isSample;
-          return `<tr>
-            <td style="font-family:monospace;">${o.orderNumber}${isSample ? "<br/><span style='color:#B8860B;font-size:9px;'>SAMPLE</span>" : ""}</td>
-            <td><b>${c?.name || o.customerName || "N/A"}</b>${c?.customerCode ? `<br/><span style="color:#888;font-size:9px;">${c.customerCode}</span>` : ""}</td>
-            <td>${o.deliveryAddress || c?.physicalAddress || "N/A"}${c?.city ? `, ${c.city}` : ""}</td>
-            <td>${c?.phone || "-"}</td>
-            <td>${(o.items || []).map((it: any) => `${it.quantity} ${it.unitLabel || ""} ${it.productName}`).join("<br/>")}</td>
-            <td class="cod" style="text-align:right;">${isCod ? "R " + Number(o.total || 0).toLocaleString("en-ZA", { minimumFractionDigits: 2 }) : isSample ? "FREE" : "Account"}</td>
-          </tr>`;
-        }).join("")}
-      </tbody>
-    </table>
-    ${codTotal > 0 ? `<div class="tot">COD to collect on ${dateLabel}: <b>R ${codTotal.toLocaleString("en-ZA", { minimumFractionDigits: 2 })}</b></div>` : ""}
-  `;
-  }).join("")}
-  <div class="sign">
-    <div><div class="sig-line"></div><div class="sig-label">Driver Name &amp; Signature</div></div>
-    <div><div class="sig-line"></div><div class="sig-label">Time Out / Time Back</div></div>
-  </div>
-  <script>
-    (function(){ var done=false; function printIt(){ if(!done){ done=true; setTimeout(function(){ window.print(); }, 200); } } if(document.readyState==='complete') printIt(); else window.onload=printIt; setTimeout(printIt, 2000); })();
-  </script>
-</body></html>`);
-    w.document.close();
-  }
-
   async function handlePhoto(file: File | undefined) {
     if (!file) return;
     if (photos.length >= MAX_PHOTOS) return;
@@ -318,6 +304,8 @@ export default function DeliveryView() {
     setSignature(null);
     setPhotos([]);
     setNote("");
+    setCheckedIn(null);
+    setIssueType("");
   }
 
   /** Confirm delivery: write proof fields + status onto the order and push to
@@ -340,38 +328,74 @@ export default function DeliveryView() {
         deliverySignature: signature,
         deliveryPhotos: photos,
         deliveryNote: note || null,
+        // CLUSTER 3 — check-in GEO + issue captured at the door (audit trail)
+        deliveryCheckIn: checkedIn || null,
+        deliveryIssue: issueType || null,
         updatedAt: nowIso,
       };
       localStorage.setItem("sgf_orders", JSON.stringify(allOrders));
       reloadFromStorage(["sgf_orders"]);
       try { await pushOrder(allOrders[idx]); } catch (e: any) { console.warn("[DeliveryView] Firebase push:", e?.message); }
-      window.dispatchEvent(new CustomEvent("firebaseDataReceived", { detail: { type: "orders", count: 1 } }));
-      await utils.order.list.invalidate();
-      await utils.order.getStats.invalidate();
-      await utils.invoice.list.invalidate();
-      await utils.invoice.getStats.invalidate();
-      await utils.salesRep.getStats.invalidate();
-      await utils.salesRep.getSalesBreakdown.invalidate();
-      await utils.sampleReport.getAll.invalidate();
+      // Notify the rest of the app (orders list, stats, invoices)
+      try { window.dispatchEvent(new CustomEvent("firebaseDataReceived", { detail: { type: "orders", count: 1 } })); } catch {}
+      try {
+        await utils.order.list.invalidate();
+        await utils.order.getStats.invalidate();
+        await utils.invoice.list.invalidate();
+        await utils.invoice.get.invalidate();
+        await utils.salesRep.dashboard.invalidate();
+        await utils.salesRep.sampleReport.invalidate();
+      } catch {}
       resetForm();
     } finally {
       setBusy(false);
     }
   }
 
-  const activeOrder = readyOrders.find((o: any) => o.id == activeId);
-
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="font-display font-semibold text-white" style={{ fontSize: "clamp(1.8rem, 3vw, 2.5rem)", letterSpacing: "-0.03em" }}>Deliveries</h1>
+        <h1 className="font-display font-semibold text-white" style={{ fontSize: "clamp(1.8rem, 3vw, 2.5rem)", letterSpacing: "-0.03em" }}>Trip Sheet</h1>
         <p className="text-[#8A8B8C] font-body text-sm mt-1">
-          {readyOrders.length} order{readyOrders.length === 1 ? "" : "s"} ready for delivery{deliveredToday.length > 0 ? ` · ${deliveredToday.length} delivered today` : ""}
+          {readyOrders.length} stop{readyOrders.length === 1 ? "" : "s"} on today's run, in delivery order{deliveredToday.length > 0 ? ` · ${deliveredToday.length} delivered today` : ""}
         </p>
-        {readyOrders.length > 0 && (
-          <button type="button" onClick={printTripSheet} className="btn-secondary text-xs mt-3">
-            <Printer className="w-3 h-3" /> Print Trip Sheet ({readyOrders.length})
-          </button>
+        {/* CLUSTER 3 — ADMIN: Today's Deliveries. Admin selects the orders going
+            out today and generates SGF/RC invoices BEFORE the run starts. */}
+        {isAdmin && readyOrders.length > 0 && (
+          <div className="card-surface mt-4 overflow-hidden">
+            <div className="p-3 flex items-center justify-between flex-wrap gap-2" style={{ borderBottom: "1px solid #18191A" }}>
+              <span className="font-body font-semibold text-white text-sm flex items-center gap-2"><FileText className="w-4 h-4" style={{ color: "#D4A843" }} /> Today's Deliveries</span>
+              <button
+                type="button"
+                disabled={invBusy}
+                onClick={generateInvoicesBulk}
+                className="btn-primary text-xs"
+                style={{ opacity: invBusy ? 0.6 : 1 }}
+              >
+                {invBusy ? "Generating..." : `Generate Invoices (${checkedIds.size || 0})`}
+              </button>
+            </div>
+            {readyOrders.map((o: any) => {
+              const inv = invoiceFor(o.id);
+              const hasInv = !!inv;
+              return (
+                <label key={o.id} className="flex items-center gap-3 px-3 py-2.5 cursor-pointer" style={{ borderBottom: "1px solid #18191A", opacity: hasInv ? 0.6 : 1 }}>
+                  <input
+                    type="checkbox"
+                    checked={hasInv ? false : checkedIds.has(o.id)}
+                    disabled={hasInv}
+                    onChange={() => toggleChecked(o.id)}
+                    className="w-4 h-4 accent-[#D4A843]"
+                  />
+                  <span className="font-mono-data text-xs" style={{ color: "#D4A843" }}>{o.orderNumber}</span>
+                  <span className="text-xs text-[#E8E8E9] font-body truncate flex-1">{getCustomer(o)?.name || o.customerName || "N/A"}</span>
+                  <span className="text-[10px] font-body flex-shrink-0" style={{ color: hasInv ? "#4ADE80" : "#8A8B8C" }}>
+                    {hasInv ? `${inv.invoiceNumber} ✓` : o.orderType === "sample" ? "sample" : `R ${Number(o.total || 0).toLocaleString("en-ZA", { minimumFractionDigits: 2 })}`}
+                  </span>
+                </label>
+              );
+            })}
+          </div>
         )}
       </div>
 
@@ -383,25 +407,31 @@ export default function DeliveryView() {
         </div>
       )}
 
-      {readyOrders.map((order: any) => {
+      {readyOrders.map((order: any, stopIndex: number) => {
         const customer = getCustomer(order);
         const isSample = order.orderType === "sample";
         const isCod = order.paymentTerms === "cod";
         const isActive = activeId === order.id;
+        // CLUSTER 3 — NO-SKIP RULE: a stop only unlocks once every stop before
+        // it has been delivered. The next stop shows as "Up next".
+        const prevStopsDone = readyOrders.slice(0, stopIndex).every((o: any) => o.status === "delivered");
+        const unlocked = stopIndex === 0 || prevStopsDone;
+        const inv = invoiceFor(order.id);
         return (
-          <div key={order.id} className="card-surface overflow-hidden" style={{ borderLeft: `4px solid ${isActive ? "#D4A843" : "#4ADE80"}` }}>
+          <div key={order.id} className="card-surface overflow-hidden" style={{ borderLeft: `4px solid ${isActive ? "#D4A843" : unlocked ? "#4ADE80" : "#2A2B2C"}`, opacity: unlocked ? 1 : 0.45 }}>
             {/* Order header */}
             <div className="p-4">
               <div className="flex items-start justify-between gap-3 flex-wrap">
                 <div className="min-w-0">
                   <div className="font-mono-data text-sm" style={{ color: "#D4A843" }}>
+                    <span className="inline-flex items-center justify-center w-5 h-5 rounded-full text-[10px] font-bold mr-1.5" style={{ backgroundColor: unlocked ? "rgba(74,222,128,0.15)" : "#2A2B2C", color: unlocked ? "#4ADE80" : "#8A8B8C" }}>{stopIndex + 1}</span>
                     {order.orderNumber}
                     {isSample && <span className="ml-2 status-badge text-xs" style={{ backgroundColor: "rgba(212,168,67,0.15)", color: "#D4A843" }}><FlaskConical className="w-3 h-3 inline" /> SAMPLE</span>}
                   </div>
                   <div className="font-body font-semibold text-white mt-0.5">{customer?.name || order.customerName || "N/A"}</div>
                 </div>
-                <span className="status-badge flex-shrink-0" style={{ backgroundColor: "rgba(74,222,128,0.15)", color: "#4ADE80" }}>
-                  <Truck className="w-3 h-3 inline mr-1" /> Ready
+                <span className="status-badge flex-shrink-0" style={{ backgroundColor: unlocked ? "rgba(74,222,128,0.15)" : "rgba(138,139,140,0.1)", color: unlocked ? "#4ADE80" : "#8A8B8C" }}>
+                  <Truck className="w-3 h-3 inline mr-1" /> {unlocked ? "Ready" : "Waiting"}
                 </span>
               </div>
               <div className="flex items-center gap-4 mt-2 text-xs text-[#8A8B8C] font-body flex-wrap">
@@ -418,131 +448,180 @@ export default function DeliveryView() {
                 )}
               </div>
 
-              {/* COD collection amount — the only pricing the driver ever sees */}
+              {/* CLUSTER 3 — driver is part of the office: full invoice pricing
+                  visible on the trip sheet (per Collin's confirmation). */}
+              {inv && (
+                <div className="mt-3 p-2.5 rounded-lg flex items-center justify-between" style={{ backgroundColor: "rgba(74,222,128,0.06)", border: "1px solid rgba(74,222,128,0.25)" }}>
+                  <span className="text-xs font-body text-[#4ADE80] flex items-center gap-1.5">
+                    <FileText className="w-3 h-3" /> Invoice {inv.invoiceNumber}
+                  </span>
+                  <span className="text-[10px] text-[#8A8B8C] font-body">{inv.status === "paid" ? "PAID" : inv.status === "sent" ? "Sent" : inv.status === "overdue" ? "Overdue" : inv.status}</span>
+                </div>
+              )}
+              {!inv && !isSample && (
+                <div className="mt-3 p-2.5 rounded-lg flex items-center gap-1.5" style={{ backgroundColor: "rgba(239,68,68,0.06)", border: "1px solid rgba(239,68,68,0.3)" }}>
+                  <AlertTriangle className="w-3 h-3 text-[#EF4444]" />
+                  <span className="text-[10px] font-body text-[#EF4444]">No invoice yet — office generates before the run (Today's Deliveries above)</span>
+                </div>
+              )}
+              {isSample && (
+                <div className="mt-3 p-2.5 rounded-lg text-xs font-body" style={{ backgroundColor: "rgba(212,168,67,0.06)", border: "1px solid rgba(212,168,67,0.2)", color: "#D4A843" }}>
+                  <FlaskConical className="w-3 h-3 inline mr-1" /> SAMPLE — no charge
+                </div>
+              )}
+
+              {/* Items — driver sees quantities AND full invoice line pricing */}
+              <div className="mt-3 space-y-1">
+                {(order.items || []).map((it: any, i: number) => (
+                  <div key={i} className="flex items-center justify-between text-sm py-1" style={{ borderBottom: "1px solid #18191A" }}>
+                    <span className="text-[#E8E8E9] font-body truncate">{it.productName}{it.unitLabel ? <span className="text-[#8A8B8C] text-xs ml-1">({it.unitLabel})</span> : ""}</span>
+                    <span className="text-white font-display font-semibold flex-shrink-0 ml-3">
+                      {it.quantity}{it.unitLabel ? ` ${it.unitLabel}` : ""}
+                      {!isSample && <span className="text-[#8A8B8C] font-normal text-xs ml-2">R {Number(it.lineTotal || 0).toLocaleString("en-ZA", { minimumFractionDigits: 2 })}</span>}
+                    </span>
+                  </div>
+                ))}
+              </div>
+              {!isSample && (
+                <div className="flex justify-end gap-4 text-sm mt-1 pt-1">
+                  <span className="text-[#8A8B8C]">Subtotal: <span className="text-white">R {Number(order.subtotal || 0).toLocaleString("en-ZA", { minimumFractionDigits: 2 })}</span></span>
+                  <span className="text-[#8A8B8C]">VAT 15%: <span className="text-white">R {Number(order.vatAmount || 0).toLocaleString("en-ZA", { minimumFractionDigits: 2 })}</span></span>
+                  <span className="font-display font-semibold" style={{ color: "#D4A843" }}>R {Number(order.total || 0).toLocaleString("en-ZA", { minimumFractionDigits: 2 })}</span>
+                </div>
+              )}
               {isCod && !isSample && (
-                <div className="mt-3 p-3 rounded-lg flex items-center justify-between" style={{ backgroundColor: "rgba(212,168,67,0.08)", border: "1px solid rgba(212,168,67,0.3)" }}>
+                <div className="mt-2 p-3 rounded-lg flex items-center justify-between" style={{ backgroundColor: "rgba(212,168,67,0.08)", border: "1px solid rgba(212,168,67,0.3)" }}>
                   <span className="text-xs font-body" style={{ color: "#D4A843" }}><Banknote className="w-3 h-3 inline mr-1" /> COLLECT ON DELIVERY (COD)</span>
                   <span className="font-display font-semibold text-lg" style={{ color: "#D4A843" }}>
                     R {Number(order.total || 0).toLocaleString("en-ZA", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                   </span>
                 </div>
               )}
-              {isSample && (
-                <div className="mt-3 p-3 rounded-lg text-xs font-body" style={{ backgroundColor: "rgba(212,168,67,0.06)", border: "1px solid rgba(212,168,67,0.2)", color: "#D4A843" }}>
-                  <FlaskConical className="w-3 h-3 inline mr-1" /> SAMPLE — no charge
-                </div>
-              )}
 
-              {/* CLUSTER 3 — invoice chip + driver-tap Generate Invoice */}
-              {(() => {
-                const inv = invoiceFor(order.id);
-                if (inv) {
-                  return (
-                    <div className="mt-3 p-2.5 rounded-lg flex items-center justify-between" style={{ backgroundColor: "rgba(74,222,128,0.06)", border: "1px solid rgba(74,222,128,0.25)" }}>
-                      <span className="text-xs font-body text-[#4ADE80] flex items-center gap-1.5">
-                        <FileText className="w-3 h-3" /> Invoice {inv.invoiceNumber}
-                      </span>
-                      <span className="text-[10px] text-[#8A8B8C] font-body">{inv.status === "paid" ? "PAID" : inv.status === "sent" ? "Sent" : inv.status === "overdue" ? "Overdue" : inv.status}</span>
-                    </div>
-                  );
-                }
-                return (
-                  <button
-                    type="button"
-                    disabled={invBusy}
-                    onClick={() => generateInvoice(order)}
-                    className="mt-3 w-full p-2.5 rounded-lg text-xs font-body flex items-center justify-center gap-1.5 cursor-pointer"
-                    style={{ backgroundColor: "rgba(239,68,68,0.08)", border: "1px solid rgba(239,68,68,0.4)", color: invBusy ? "#8A8B8C" : "#EF4444" }}
-                  >
-                    <FileText className="w-3 h-3" />
-                    {invBusy ? "Generating..." : "Generate Invoice (tap when delivering)"}
+              {/* CLUSTER 3 — per-stop action row: locked/unlocked start */}
+              {!isActive ? (
+                unlocked ? (
+                  <button type="button" onClick={() => { resetForm(); setActiveId(order.id); }} className="btn-primary w-full justify-center mt-4">
+                    <Truck className="w-4 h-4" /> {stopIndex === 0 ? "Start Delivery" : "Next Stop"}
                   </button>
-                );
-              })()}
-
-              {/* Items (quantities only — no pricing) */}
-              <div className="mt-3 space-y-1">
-                {(order.items || []).map((it: any, i: number) => (
-                  <div key={i} className="flex items-center justify-between text-sm py-1" style={{ borderBottom: "1px solid #18191A" }}>
-                    <span className="text-[#E8E8E9] font-body truncate">{it.productName}</span>
-                    <span className="text-white font-display font-semibold flex-shrink-0 ml-3">
-                      {it.quantity}{it.unitLabel ? ` ${it.unitLabel}` : ""}
-                    </span>
+                ) : (
+                  <div className="mt-4 p-3 rounded-lg text-xs text-center font-body" style={{ backgroundColor: "#131415", border: "1px solid #222324", color: "#8A8B8C" }}>
+                    Complete stop {stopIndex} before this one unlocks — no skipping the route
                   </div>
-                ))}
-              </div>
-
-              {/* Delivery proof form */}
-              {isActive ? (
+                )
+              ) : (
                 <div className="mt-4 space-y-4">
-                  <div>
-                    <label className="label-text block mb-1.5 flex items-center gap-1"><PenLine className="w-3 h-3" /> Customer Signature *</label>
-                    <SignaturePad onChange={setSignature} />
-                  </div>
+                  {/* STEP 1 — navigate to the customer */}
+                  <button type="button" onClick={() => navigateTo(customer, order)} className="btn-secondary w-full justify-center text-sm">
+                    <Navigation className="w-4 h-4" /> Navigate to {customer?.name || order.customerName || "customer"} (Google Maps)
+                  </button>
 
-                  <div>
-                    <label className="label-text block mb-1.5 flex items-center gap-1"><Camera className="w-3 h-3" /> Delivery Photos ({photos.length}/{MAX_PHOTOS})</label>
-                    <div className="flex gap-2 flex-wrap">
-                      {photos.map((p, i) => (
-                        <div key={i} className="relative" style={{ width: 72, height: 72 }}>
-                          <img src={p} alt={`Delivery ${i + 1}`} className="rounded-md object-cover" style={{ width: 72, height: 72, border: "1px solid #2A2B2C" }} />
-                          <button
-                            type="button"
-                            onClick={() => setPhotos((prev) => prev.filter((_, j) => j !== i))}
-                            className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full flex items-center justify-center cursor-pointer"
-                            style={{ backgroundColor: "#EF4444", color: "#fff" }}
-                            title="Remove photo"
-                          >
-                            <X className="w-3 h-3" />
-                          </button>
-                        </div>
-                      ))}
-                      {photos.length < MAX_PHOTOS && (
-                        <button
-                          type="button"
-                          disabled={photoBusy}
-                          onClick={() => fileRef.current?.click()}
-                          className="rounded-md flex flex-col items-center justify-center cursor-pointer"
-                          style={{ width: 72, height: 72, border: "2px dashed #2A2B2C", color: "#8A8B8C", opacity: photoBusy ? 0.5 : 1 }}
-                        >
-                          <Camera className="w-5 h-5" />
-                          <span className="text-[10px] mt-1">{photoBusy ? "..." : "Add"}</span>
-                        </button>
-                      )}
-                    </div>
-                    <input
-                      ref={fileRef}
-                      type="file"
-                      accept="image/*"
-                      capture="environment"
-                      className="hidden"
-                      onChange={(e) => handlePhoto(e.target.files?.[0])}
-                    />
-                  </div>
-
-                  <div>
-                    <label className="label-text block mb-1.5">Delivery Note (optional)</label>
-                    <textarea value={note} onChange={(e) => setNote(e.target.value)} className="input-field" rows={2} placeholder="e.g. Left with security guard, gate 3..." />
-                  </div>
-
-                  <div className="flex gap-2">
+                  {/* STEP 2 — check-in with GEO before the order opens for signature */}
+                  {!checkedIn ? (
                     <button
                       type="button"
-                      disabled={busy}
-                      onClick={() => confirmDelivery(order)}
-                      className="btn-primary flex-1 justify-center"
-                      style={(!signature || busy) ? { opacity: 0.5, cursor: "not-allowed" } : {}}
+                      disabled={geoBusy}
+                      onClick={() => driverCheckIn(order, customer)}
+                      className="btn-primary w-full justify-center"
+                      style={{ backgroundColor: "#6366F1", opacity: geoBusy ? 0.6 : 1 }}
                     >
-                      <CheckCircle className="w-4 h-4" />
-                      {busy ? "Saving..." : "Confirm Delivery"}
+                      <LocateFixed className="w-4 h-4" />
+                      {geoBusy ? "Getting GPS..." : "Check In at Customer (GPS)"}
                     </button>
-                    <button type="button" disabled={busy} onClick={resetForm} className="btn-secondary">Cancel</button>
-                  </div>
+                  ) : (
+                    <div className="p-3 rounded-lg" style={{ backgroundColor: "rgba(99,102,241,0.06)", border: "1px solid rgba(99,102,241,0.3)" }}>
+                      <div className="flex items-center gap-2 text-xs font-body" style={{ color: "#6366F1" }}>
+                        <UserCheck className="w-4 h-4" /> Checked in at {new Date(checkedIn.at).toLocaleTimeString("en-ZA", { hour: "2-digit", minute: "2-digit" })}
+                      </div>
+                      <div className="text-[10px] text-[#8A8B8C] font-body mt-1">
+                        GPS {checkedIn.lat.toFixed(5)}, {checkedIn.lng.toFixed(5)}
+                        {checkedIn.distanceKm !== null && ` · ${checkedIn.distanceKm < 1 ? (checkedIn.distanceKm * 1000).toFixed(0) + " m" : checkedIn.distanceKm.toFixed(1) + " km"} from saved address`}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* STEP 3 — signature + photos + issue (only after check-in) */}
+                  {checkedIn && (
+                    <>
+                      <div>
+                        <label className="label-text block mb-1.5 flex items-center gap-1"><PenLine className="w-3 h-3" /> Customer Signature *</label>
+                        <SignaturePad onChange={setSignature} />
+                      </div>
+
+                      <div>
+                        <label className="label-text block mb-1.5 flex items-center gap-1"><Camera className="w-3 h-3" /> Delivery Photos ({photos.length}/{MAX_PHOTOS})</label>
+                        <div className="flex gap-2 flex-wrap">
+                          {photos.map((p, i) => (
+                            <div key={i} className="relative" style={{ width: 72, height: 72 }}>
+                              <img src={p} alt={`Delivery ${i + 1}`} className="rounded-md object-cover" style={{ width: 72, height: 72, border: "1px solid #2A2B2C" }} />
+                              <button
+                                type="button"
+                                onClick={() => setPhotos((prev) => prev.filter((_, j) => j !== i))}
+                                className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full flex items-center justify-center cursor-pointer"
+                                style={{ backgroundColor: "#EF4444", color: "#fff" }}
+                                title="Remove photo"
+                              >
+                                <X className="w-3 h-3" />
+                              </button>
+                            </div>
+                          ))}
+                          {photos.length < MAX_PHOTOS && (
+                            <button
+                              type="button"
+                              disabled={photoBusy}
+                              onClick={() => fileRef.current?.click()}
+                              className="rounded-md flex flex-col items-center justify-center cursor-pointer"
+                              style={{ width: 72, height: 72, border: "2px dashed #2A2B2C", color: "#8A8B8C", opacity: photoBusy ? 0.5 : 1 }}
+                            >
+                              <Camera className="w-5 h-5" />
+                              <span className="text-[10px] mt-1">{photoBusy ? "..." : "Add"}</span>
+                            </button>
+                          )}
+                        </div>
+                        <input
+                          ref={fileRef}
+                          type="file"
+                          accept="image/*"
+                          capture="environment"
+                          className="hidden"
+                          onChange={(e) => handlePhoto(e.target.files?.[0])}
+                        />
+                      </div>
+
+                      {/* CLUSTER 3 — issues recorded at the door */}
+                      <div>
+                        <label className="label-text block mb-1.5 flex items-center gap-1"><AlertTriangle className="w-3 h-3" /> Issue at stop (if any)</label>
+                        <select value={issueType} onChange={(e) => setIssueType(e.target.value)} className="input-field w-full text-sm">
+                          <option value="">No issue — clean delivery</option>
+                          <option value="short">Short delivery — customer took less</option>
+                          <option value="damaged">Damaged goods on arrival</option>
+                          <option value="refused">Refused — customer rejected</option>
+                          <option value="partial">Partial — some items only</option>
+                          <option value="other">Other (describe in note)</option>
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="label-text block mb-1.5">Delivery Note (optional)</label>
+                        <textarea value={note} onChange={(e) => setNote(e.target.value)} className="input-field" rows={2} placeholder="e.g. Left with security guard, gate 3..." />
+                      </div>
+
+                      <div className="flex gap-2">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => confirmDelivery(order)}
+                          className="btn-primary flex-1 justify-center"
+                          style={(!signature || busy) ? { opacity: 0.5, cursor: "not-allowed" } : {}}
+                        >
+                          <CheckCircle className="w-4 h-4" />
+                          {busy ? "Saving..." : "Confirm Delivery"}
+                        </button>
+                        <button type="button" disabled={busy} onClick={resetForm} className="btn-secondary">Cancel</button>
+                      </div>
+                    </>
+                  )}
                 </div>
-              ) : (
-                <button type="button" onClick={() => { resetForm(); setActiveId(order.id); }} className="btn-primary w-full justify-center mt-4">
-                  <Truck className="w-4 h-4" /> Start Delivery
-                </button>
               )}
             </div>
           </div>

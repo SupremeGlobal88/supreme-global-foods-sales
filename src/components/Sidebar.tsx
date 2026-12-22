@@ -5,7 +5,7 @@ import {
   LayoutDashboard, Package, Users, ShoppingCart, FileText,
   Calendar, UserCog, CreditCard, Settings, LogOut, Globe,
   Bell, FlaskConical, ShieldAlert, Archive, X, Wallet,
-  FileSpreadsheet, Banknote, TrendingUp, Building2, ClipboardList, Eye, Terminal,
+  FileSpreadsheet, Banknote, TrendingUp, Building2, ClipboardList, Eye, Terminal, Lock,
 } from "lucide-react";
 
 const allNavItems = [
@@ -21,6 +21,7 @@ const allNavItems = [
   { path: "/sales-rep-reports", label: "Rep Reports", icon: TrendingUp },
   { path: "/sales-reps", label: "Sales Reps", icon: UserCog },
   { path: "/collections", label: "Collections", icon: CreditCard },
+  { path: "/cashup", label: "Cash Up", icon: Lock },
   { path: "/follow-ups", label: "Follow-ups", icon: Bell },
   { path: "/sample-reports", label: "Samples", icon: FlaskConical },
   { path: "/sales-report", label: "Sales Report", icon: FileSpreadsheet },

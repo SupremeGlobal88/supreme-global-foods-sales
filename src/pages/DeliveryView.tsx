@@ -1,11 +1,11 @@
 import { useState, useRef, useEffect } from "react";
 import { trpc } from "@/providers/trpc";
 import { useAuth } from "@/hooks/useAuth";
-import { reloadFromStorage } from "@/lib/dataService";
+import { reloadFromStorage, generateInvoiceForOrder, dataService } from "@/lib/dataService";
 import { pushOrder } from "@/lib/firebaseSync";
 import {
   Truck, CheckCircle, MapPin, Phone, Camera, X, PenLine,
-  Calendar, Banknote, Package, FlaskConical, FileText,
+  Calendar, Banknote, Package, FlaskConical, FileText, Printer,
 } from "lucide-react";
 
 /**
@@ -19,6 +19,8 @@ import {
  *    use (localStorage sgf_orders -> pushOrder -> reloadFromStorage -> event)
  * Pricing is hidden EXCEPT the COD collection amount when paymentTerms === "cod",
  * because the driver physically needs to collect that cash.
+ * CLUSTER 3: trip sheet printout (all ready orders, grouped by delivery date)
+ * and driver-tap invoice generation on delivery day.
  */
 
 const MAX_PHOTOS = 3;
@@ -149,7 +151,49 @@ export default function DeliveryView() {
   const [note, setNote] = useState("");
   const [photoBusy, setPhotoBusy] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [invBusy, setInvBusy] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
+
+  // CLUSTER 3 — invoice state per order: refresh invoices on mount + poll,
+  // so the Generate Invoice / invoice number chips always reflect the cloud.
+  const { data: invoices } = trpc.invoice.list.useQuery(undefined, {
+    refetchInterval: 5000,
+    refetchOnMount: "always",
+  });
+  const invoiceFor = (orderId: any) =>
+    (invoices || []).find((i: any) => i.orderId == orderId && (i.invoiceNumber?.startsWith("SGF") || i.invoiceNumber?.startsWith("RC")));
+
+  // CLUSTER 3 — driver taps to generate the invoice ON delivery day.
+  // Mirrors GenerateInvoiceButton in OrdersPage: generate -> push invoice AND
+  // order to Firebase -> refetch so the chip updates on all devices.
+  async function generateInvoice(order: any) {
+    if (invBusy) return;
+    setInvBusy(true);
+    try {
+      reloadFromStorage();
+      const invNum = generateInvoiceForOrder(order.id);
+      if (invNum) {
+        try {
+          const allInv = dataService.invoice.list();
+          const newInv = allInv.find((i: any) => i.orderId == order.id && i.invoiceNumber === invNum);
+          const allOrd = dataService.order.list();
+          const updatedOrd = allOrd.find((o: any) => o.id == order.id);
+          const { pushInvoice } = await import("@/lib/firebaseSync");
+          if (newInv) await pushInvoice(newInv);
+          if (updatedOrd) await pushOrder(updatedOrd);
+        } catch (e: any) {
+          console.warn("[DeliveryView] Firebase push:", e?.message);
+        }
+        await utils.invoice.list.refetch();
+        reloadFromStorage();
+        alert("Invoice " + invNum + " created and synced!");
+      } else {
+        alert("Invoice generation is busy. Please wait and try again.");
+      }
+    } finally {
+      setInvBusy(false);
+    }
+  }
 
   const { data: orders } = trpc.order.list.useQuery(undefined, {
     refetchInterval: 5000,
@@ -180,6 +224,78 @@ export default function DeliveryView() {
 
   function getCustomer(order: any) {
     return (customers || []).find((c: any) => c.id == order.customerId);
+  }
+
+  /** CLUSTER 3 — print the trip sheet: ALL ready orders, grouped by delivery
+   *  date, each with the COD amount to collect. Driver signs at the bottom. */
+  function printTripSheet() {
+    if (readyOrders.length === 0) { alert("No orders are Ready for Delivery right now."); return; }
+    const groups: Record<string, any[]> = {};
+    for (const o of readyOrders) {
+      const key = o.deliveryDate || "9999-12-31";
+      (groups[key] = groups[key] || []).push(o);
+    }
+    const dates = Object.keys(groups).sort();
+    const printDate = new Date().toLocaleString("en-ZA", { dateStyle: "medium", timeStyle: "short" });
+    const w = window.open("", "_blank");
+    if (!w) return;
+    w.document.write(`
+<html><head><title>Trip Sheet - ${printDate}</title>
+<style>
+  @page { size: A4; margin: 10mm; }
+  @media print { body { padding: 0; } }
+  body { font-family: Arial, sans-serif; padding: 20px; max-width: 800px; margin: 0 auto; color: #333; }
+  .doc-title { text-align: center; color: #B8860B; font-size: 22px; font-weight: bold; letter-spacing: 2px; margin: 10px 0 4px; }
+  .doc-sub { text-align: center; font-size: 11px; color: #888; margin-bottom: 14px; }
+  .date-head { font-size: 12px; font-weight: bold; color: #B8860B; text-transform: uppercase; letter-spacing: 1px; border-bottom: 2px solid #B8860B; padding-bottom: 3px; margin: 16px 0 6px; }
+  table { width: 100%; border-collapse: collapse; margin-top: 6px; }
+  th { background: #B8860B; color: white; padding: 7px 8px; text-align: left; font-size: 10px; text-transform: uppercase; letter-spacing: 1px; }
+  td { padding: 7px 8px; border-bottom: 1px solid #e0e0e0; font-size: 11px; vertical-align: top; }
+  .cod { color: #B8860B; font-weight: bold; white-space: nowrap; }
+  .sign { margin-top: 40px; display: grid; grid-template-columns: 1fr 1fr; gap: 40px; page-break-inside: avoid; }
+  .sig-line { border-bottom: 1px solid #333; height: 40px; }
+  .sig-label { font-size: 11px; color: #666; margin-top: 6px; }
+  .tot { margin-top: 8px; text-align: right; font-size: 11px; color: #666; }
+  .tot b { color: #B8860B; font-size: 13px; }
+</style></head><body>
+  <div class="doc-title">DELIVERY TRIP SHEET</div>
+  <div class="doc-sub">Supreme Global Foods &middot; Printed: ${printDate} &middot; ${readyOrders.length} order(s) &middot; ${dates.length} delivery date(s)</div>
+  ${dates.map((d) => {
+    const orders = groups[d];
+    const dateLabel = d === "9999-12-31" ? "No delivery date set" : new Date(d + "T00:00:00").toLocaleDateString("en-ZA", { weekday: "long", day: "numeric", month: "long", year: "numeric" });
+    const codTotal = orders.reduce((s: number, o: any) => s + (o.paymentTerms === "cod" && o.orderType !== "sample" ? Number(o.total || 0) : 0), 0);
+    return `
+    <div class="date-head">${dateLabel} (${orders.length} order${orders.length > 1 ? "s" : ""})</div>
+    <table>
+      <thead><tr><th>Order #</th><th>Customer</th><th>Address</th><th>Phone</th><th>Items</th><th style="text-align:right;">COD to Collect</th></tr></thead>
+      <tbody>
+        ${orders.map((o: any) => {
+          const c = getCustomer(o);
+          const isSample = o.orderType === "sample";
+          const isCod = o.paymentTerms === "cod" && !isSample;
+          return `<tr>
+            <td style="font-family:monospace;">${o.orderNumber}${isSample ? "<br/><span style='color:#B8860B;font-size:9px;'>SAMPLE</span>" : ""}</td>
+            <td><b>${c?.name || o.customerName || "N/A"}</b>${c?.customerCode ? `<br/><span style="color:#888;font-size:9px;">${c.customerCode}</span>` : ""}</td>
+            <td>${o.deliveryAddress || c?.physicalAddress || "N/A"}${c?.city ? `, ${c.city}` : ""}</td>
+            <td>${c?.phone || "-"}</td>
+            <td>${(o.items || []).map((it: any) => `${it.quantity} ${it.unitLabel || ""} ${it.productName}`).join("<br/>")}</td>
+            <td class="cod" style="text-align:right;">${isCod ? "R " + Number(o.total || 0).toLocaleString("en-ZA", { minimumFractionDigits: 2 }) : isSample ? "FREE" : "Account"}</td>
+          </tr>`;
+        }).join("")}
+      </tbody>
+    </table>
+    ${codTotal > 0 ? `<div class="tot">COD to collect on ${dateLabel}: <b>R ${codTotal.toLocaleString("en-ZA", { minimumFractionDigits: 2 })}</b></div>` : ""}
+  `;
+  }).join("")}
+  <div class="sign">
+    <div><div class="sig-line"></div><div class="sig-label">Driver Name &amp; Signature</div></div>
+    <div><div class="sig-line"></div><div class="sig-label">Time Out / Time Back</div></div>
+  </div>
+  <script>
+    (function(){ var done=false; function printIt(){ if(!done){ done=true; setTimeout(function(){ window.print(); }, 200); } } if(document.readyState==='complete') printIt(); else window.onload=printIt; setTimeout(printIt, 2000); })();
+  </script>
+</body></html>`);
+    w.document.close();
   }
 
   async function handlePhoto(file: File | undefined) {
@@ -252,6 +368,11 @@ export default function DeliveryView() {
         <p className="text-[#8A8B8C] font-body text-sm mt-1">
           {readyOrders.length} order{readyOrders.length === 1 ? "" : "s"} ready for delivery{deliveredToday.length > 0 ? ` · ${deliveredToday.length} delivered today` : ""}
         </p>
+        {readyOrders.length > 0 && (
+          <button type="button" onClick={printTripSheet} className="btn-secondary text-xs mt-3">
+            <Printer className="w-3 h-3" /> Print Trip Sheet ({readyOrders.length})
+          </button>
+        )}
       </div>
 
       {readyOrders.length === 0 && (
@@ -311,6 +432,33 @@ export default function DeliveryView() {
                   <FlaskConical className="w-3 h-3 inline mr-1" /> SAMPLE — no charge
                 </div>
               )}
+
+              {/* CLUSTER 3 — invoice chip + driver-tap Generate Invoice */}
+              {(() => {
+                const inv = invoiceFor(order.id);
+                if (inv) {
+                  return (
+                    <div className="mt-3 p-2.5 rounded-lg flex items-center justify-between" style={{ backgroundColor: "rgba(74,222,128,0.06)", border: "1px solid rgba(74,222,128,0.25)" }}>
+                      <span className="text-xs font-body text-[#4ADE80] flex items-center gap-1.5">
+                        <FileText className="w-3 h-3" /> Invoice {inv.invoiceNumber}
+                      </span>
+                      <span className="text-[10px] text-[#8A8B8C] font-body">{inv.status === "paid" ? "PAID" : inv.status === "sent" ? "Sent" : inv.status === "overdue" ? "Overdue" : inv.status}</span>
+                    </div>
+                  );
+                }
+                return (
+                  <button
+                    type="button"
+                    disabled={invBusy}
+                    onClick={() => generateInvoice(order)}
+                    className="mt-3 w-full p-2.5 rounded-lg text-xs font-body flex items-center justify-center gap-1.5 cursor-pointer"
+                    style={{ backgroundColor: "rgba(239,68,68,0.08)", border: "1px solid rgba(239,68,68,0.4)", color: invBusy ? "#8A8B8C" : "#EF4444" }}
+                  >
+                    <FileText className="w-3 h-3" />
+                    {invBusy ? "Generating..." : "Generate Invoice (tap when delivering)"}
+                  </button>
+                );
+              })()}
 
               {/* Items (quantities only — no pricing) */}
               <div className="mt-3 space-y-1">

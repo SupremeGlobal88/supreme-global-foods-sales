@@ -1,13 +1,12 @@
 import { useState, useRef, useEffect } from "react";
 import { trpc } from "@/providers/trpc";
 import { useAuth } from "@/hooks/useAuth";
-import { useRole } from "@/hooks/useRole";
-import { reloadFromStorage, generateInvoiceForOrder, dataService } from "@/lib/dataService";
+import { reloadFromStorage } from "@/lib/dataService";
 import { pushOrder } from "@/lib/firebaseSync";
 import {
   Truck, CheckCircle, MapPin, Phone, Camera, X, PenLine,
   Calendar, Banknote, Package, FlaskConical, FileText, Navigation,
-  LocateFixed, AlertTriangle, UserCheck,
+  LocateFixed, AlertTriangle, UserCheck, MessageCircle, Mail,
 } from "lucide-react";
 
 /**
@@ -20,8 +19,8 @@ import {
  *    NO-SKIP rule (stop N unlocks only after N-1 is confirmed),
  *    issue recording at the door, then signature pad + photos + confirm.
  *  - driver is part of the office: full invoice pricing is visible per stop.
- *  - ADMIN panel "Today's Deliveries": admin selects the ready orders going
- *    out and generates SGF/RC invoices BEFORE the run (Cluster 3 spec).
+ *  - Invoice generation lives on TAB3 (Ready — Invoicing & Dispatch) per the
+ *    script; the driver sees each stop's SGF/RC invoice number + full pricing.
  *  - CLUSTER 4 — COD stops: customer seals the money bag with a 6-digit seal;
  *    driver enters the seal number + photographs the sealed bag. The office
  *    (Cash Up page) opens the seal, counts the cash and allocates it.
@@ -150,7 +149,6 @@ function SignaturePad({ onChange }: { onChange: (dataUrl: string | null) => void
 
 export default function DeliveryView() {
   const { user } = useAuth();
-  const { isAdmin } = useRole();
   const utils = trpc.useUtils();
 
   const [activeId, setActiveId] = useState<number | string | null>(null);
@@ -159,11 +157,11 @@ export default function DeliveryView() {
   const [note, setNote] = useState("");
   const [photoBusy, setPhotoBusy] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [invBusy, setInvBusy] = useState(false);
   const [geoBusy, setGeoBusy] = useState(false);
   const [checkedIn, setCheckedIn] = useState<{ lat: number; lng: number; at: string; distanceKm: number | null } | null>(null);
   const [issueType, setIssueType] = useState<string>("");
-  const [checkedIds, setCheckedIds] = useState<Set<number | string>>(new Set());
+  // CLUSTER 4 — signature -> automatic email + WhatsApp to the customer
+  const [deliveryNotice, setDeliveryNotice] = useState<{ order: any; customer: any } | null>(null);
   // CLUSTER 4 — cash-up & seals: customer seals the money bag with a free-typed
   // 6-digit seal; driver photographs the sealed bag. Admin opens it later.
   const [sealNumber, setSealNumber] = useState("");
@@ -173,55 +171,13 @@ export default function DeliveryView() {
   const sealFileRef = useRef<HTMLInputElement>(null);
 
   // CLUSTER 3 — invoice state per order: refresh invoices on mount + poll,
-  // so the Generate Invoice / invoice number chips always reflect the cloud.
+  // so the invoice number chips always reflect the cloud.
   const { data: invoices } = trpc.invoice.list.useQuery(undefined, {
     refetchInterval: 5000,
     refetchOnMount: "always",
   });
   const invoiceFor = (orderId: any) =>
     (invoices || []).find((i: any) => i.orderId == orderId && (i.invoiceNumber?.startsWith("SGF") || i.invoiceNumber?.startsWith("RC")));
-
-  // CLUSTER 3 — ADMIN's "Today's Deliveries" flow: admin (or super admin)
-  // selects today's ready orders and generates SGF/RC invoices BEFORE the run.
-  // Then the driver works the trip sheet. Same generate + Firebase push
-  // pattern as GenerateInvoiceButton in OrdersPage.
-  async function generateInvoicesBulk() {
-    const targets = readyOrders.filter((o: any) => checkedIds.has(o.id) && !invoiceFor(o.id));
-    if (targets.length === 0) { alert("Select at least one order without an invoice."); return; }
-    if (!confirm(`Generate invoices for ${targets.length} order(s)?`)) return;
-    setInvBusy(true);
-    let created = 0;
-    const { pushInvoice } = await import("@/lib/firebaseSync");
-    for (const o of targets) {
-      try {
-        reloadFromStorage();
-        const invNum = generateInvoiceForOrder(o.id);
-        if (invNum) {
-          const allInv = dataService.invoice.list();
-          const newInv = allInv.find((i: any) => i.orderId == o.id && i.invoiceNumber === invNum);
-          const allOrd = dataService.order.list();
-          const updatedOrd = allOrd.find((ord: any) => ord.id == o.id);
-          if (newInv) await pushInvoice(newInv);
-          if (updatedOrd) await pushOrder(updatedOrd);
-          created++;
-        }
-      } catch (e: any) {
-        console.warn("[DeliveryView] bulk invoice:", e?.message);
-      }
-    }
-    await utils.invoice.list.refetch();
-    reloadFromStorage();
-    setInvBusy(false);
-    alert(created > 0 ? `${created} invoice(s) generated and synced.` : "No invoices could be generated — they may already exist.");
-  }
-
-  function toggleChecked(id: number | string) {
-    setCheckedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id); else next.add(id);
-      return next;
-    });
-  }
 
   // CLUSTER 3 — DRIVER CHECK-IN: capture GEO location at the customer's shop
   // BEFORE the order opens for signature. Records the GPS point and shows the
@@ -273,7 +229,7 @@ export default function DeliveryView() {
     .filter((o: any) => o.orderType !== "quote" && o.status === "ready")
     .sort((a: any, b: any) => {
       const da = a.deliveryDate ? new Date(a.deliveryDate + "T00:00:00").getTime() : Number.MAX_SAFE_INTEGER;
-      const db = b.deliveryDate ? new Date(b.deliveryDate + "T00:00:00").getTime() : Number.MAX_SAFE_INTEGER;
+      const db = b.deliveryDate ? new Date(b.deliveryDate + "T00:00:00"getTime) : Number.MAX_SAFE_INTEGER;
       if (da !== db) return da - db;
       return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
     });
@@ -381,9 +337,39 @@ export default function DeliveryView() {
         await utils.salesRep.sampleReport.invalidate();
       } catch {}
       resetForm();
+      // Script: the moment the customer signs, an email + WhatsApp are generated
+      // for the customer — offer both, prefilled (browser blocks auto-popups).
+      setDeliveryNotice({ order: allOrders[idx], customer: getCustomer(order) });
     } finally {
       setBusy(false);
     }
+  }
+
+  // CLUSTER 4 — delivery confirmation text for the customer (email + WhatsApp)
+  function deliveryNoticeText() {
+    if (!deliveryNotice) return "";
+    const o = deliveryNotice.order;
+    const inv = invoiceFor(o.id);
+    return [
+      `Hi ${(deliveryNotice.customer?.name || o.customerName || "there").split(" ")[0]},`,
+      ``,
+      `Your Supreme Global Foods order ${o.orderNumber}${inv ? ` (invoice ${inv.invoiceNumber})` : ""} was delivered and signed for at ${new Date(o.deliveredAt).toLocaleTimeString("en-ZA", { hour: "2-digit", minute: "2-digit" })}.`,
+      o.paymentTerms === "cod" && o.orderType !== "sample" ? `Amount: R ${Number(o.total || 0).toLocaleString("en-ZA", { minimumFractionDigits: 2 })} (COD — received).` : "",
+      ``,
+      `Thank you for your business.`,
+      `— Supreme Global Foods`,
+    ].filter(Boolean).join("\n");
+  }
+  function sendDeliveryWhatsApp() {
+    const phone = String(deliveryNotice?.customer?.cellPhone || deliveryNotice?.customer?.phone || "").replace(/\D/g, "");
+    if (!phone) { alert("No cell number on the customer record."); return; }
+    const intl = phone.startsWith("0") ? "27" + phone.slice(1) : phone;
+    window.open(`https://wa.me/${intl}?text=${encodeURIComponent(deliveryNoticeText())}`, "_blank");
+  }
+  function sendDeliveryEmail() {
+    const email = deliveryNotice?.customer?.email;
+    if (!email) { alert("No email address on the customer record."); return; }
+    window.open(`mailto:${email}?subject=${encodeURIComponent(`Delivered — ${deliveryNotice?.order?.orderNumber} — Supreme Global Foods`)}&body=${encodeURIComponent(deliveryNoticeText())}`, "_self");
   }
 
   return (
@@ -393,42 +379,24 @@ export default function DeliveryView() {
         <p className="text-[#8A8B8C] font-body text-sm mt-1">
           {readyOrders.length} stop{readyOrders.length === 1 ? "" : "s"} on today's run, in delivery order{deliveredToday.length > 0 ? ` · ${deliveredToday.length} delivered today` : ""}
         </p>
-        {/* CLUSTER 3 — ADMIN: Today's Deliveries. Admin selects the orders going
-            out today and generates SGF/RC invoices BEFORE the run starts. */}
-        {isAdmin && readyOrders.length > 0 && (
-          <div className="card-surface mt-4 overflow-hidden">
-            <div className="p-3 flex items-center justify-between flex-wrap gap-2" style={{ borderBottom: "1px solid #18191A" }}>
-              <span className="font-body font-semibold text-white text-sm flex items-center gap-2"><FileText className="w-4 h-4" style={{ color: "#D4A843" }} /> Today's Deliveries</span>
-              <button
-                type="button"
-                disabled={invBusy}
-                onClick={generateInvoicesBulk}
-                className="btn-primary text-xs"
-                style={{ opacity: invBusy ? 0.6 : 1 }}
-              >
-                {invBusy ? "Generating..." : `Generate Invoices (${checkedIds.size || 0})`}
+        {/* CLUSTER 3 — invoice generation lives on TAB3 (ReadyDispatchPanel);
+            here the driver only sees each stop's invoice number + pricing. */}
+        {deliveryNotice && (
+          <div className="card-surface mt-4 p-4 space-y-3" style={{ borderLeft: "4px solid #25D366" }}>
+            <div className="flex items-center justify-between">
+              <span className="text-xs text-[#8A8B8C] font-body">
+                Delivered {deliveryNotice.order.orderNumber} — the moment the customer signs, send their confirmation:
+              </span>
+              <button type="button" onClick={() => setDeliveryNotice(null)} className="text-[#8A8B8C] hover:text-white cursor-pointer"><X className="w-4 h-4" /></button>
+            </div>
+            <div className="flex gap-2 flex-wrap">
+              <button type="button" onClick={sendDeliveryWhatsApp} className="btn-secondary text-xs" style={{ borderColor: "rgba(37,211,102,0.3)", color: "#25D366" }}>
+                <MessageCircle className="w-3 h-3" /> WhatsApp Customer
+              </button>
+              <button type="button" onClick={sendDeliveryEmail} className="btn-secondary text-xs" style={{ borderColor: "rgba(59,130,246,0.3)", color: "#3B82F6" }}>
+                <Mail className="w-3 h-3" /> Email Customer
               </button>
             </div>
-            {readyOrders.map((o: any) => {
-              const inv = invoiceFor(o.id);
-              const hasInv = !!inv;
-              return (
-                <label key={o.id} className="flex items-center gap-3 px-3 py-2.5 cursor-pointer" style={{ borderBottom: "1px solid #18191A", opacity: hasInv ? 0.6 : 1 }}>
-                  <input
-                    type="checkbox"
-                    checked={hasInv ? false : checkedIds.has(o.id)}
-                    disabled={hasInv}
-                    onChange={() => toggleChecked(o.id)}
-                    className="w-4 h-4 accent-[#D4A843]"
-                  />
-                  <span className="font-mono-data text-xs" style={{ color: "#D4A843" }}>{o.orderNumber}</span>
-                  <span className="text-xs text-[#E8E8E9] font-body truncate flex-1">{getCustomer(o)?.name || o.customerName || "N/A"}</span>
-                  <span className="text-[10px] font-body flex-shrink-0" style={{ color: hasInv ? "#4ADE80" : "#8A8B8C" }}>
-                    {hasInv ? `${inv.invoiceNumber} ✓` : o.orderType === "sample" ? "sample" : `R ${Number(o.total || 0).toLocaleString("en-ZA", { minimumFractionDigits: 2 })}`}
-                  </span>
-                </label>
-              );
-            })}
           </div>
         )}
       </div>
@@ -495,7 +463,7 @@ export default function DeliveryView() {
               {!inv && !isSample && (
                 <div className="mt-3 p-2.5 rounded-lg flex items-center gap-1.5" style={{ backgroundColor: "rgba(239,68,68,0.06)", border: "1px solid rgba(239,68,68,0.3)" }}>
                   <AlertTriangle className="w-3 h-3 text-[#EF4444]" />
-                  <span className="text-[10px] font-body text-[#EF4444]">No invoice yet — office generates before the run (Today's Deliveries above)</span>
+                  <span className="text-[10px] font-body text-[#EF4444]">No invoice yet — office generates on TAB3 (Ready — Invoicing &amp; Dispatch) before the run</span>
                 </div>
               )}
               {isSample && (

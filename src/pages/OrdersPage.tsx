@@ -1234,7 +1234,7 @@ export default function OrdersPage() {
           { key: "pending", label: "PENDING", color: STATUS_LABELS.pending.color, value: stats?.pending },
           { key: "picking", label: "PICKING", color: STATUS_LABELS.picking.color, value: stats?.picking },
           { key: "ready", label: "READY", color: STATUS_LABELS.ready.color, value: stats?.ready },
-          { key: "delivered", label: "DELIVERED", color: STATUS_LABELS.delivered.color, value: stats?.delivered },
+          key: "delivered", label: "DELIVERED", color: STATUS_LABELS.delivered.color, value: stats?.delivered },
           { key: "quotes", label: "QUOTES", color: "#6366F1", value: stats?.quotes },
         ].map((card) => (
           <div key={card.key} className="card-surface p-3 text-center">

@@ -43,7 +43,7 @@ const STATUS_LABELS: Record<string, { label: string; color: string }> = {
 const COMPLETENESS_HARDEN_DATE = "2027-01-06";
 
 /** Dedicated component for Generate Invoice button.
- *  Uses tRPC useQuery with 5s polling so React auto-renders
+ *  Uses tRPC useQuery with 5s polling so React auto-re-renders
  *  when invoices change from other devices. This guarantees the
  *  button always shows correct state after any admin generates. */
 function safeNum(n: any, fallback = 0): number {
@@ -300,6 +300,11 @@ export default function OrdersPage() {
   const { user } = useAuth();
   const { isAdmin, isSalesRep, isSuperAdmin, role } = useRole();
   const myRepName = user?.name || "";
+  // BELOW-CORPORATE APPROVAL is restricted to David (Super Admin) only — per Collin, 22 Dec 2026.
+  // Other super admins keep the customer-blocking overrides (inactive / credit / COD)
+  // but can never approve a price below the corporate floor.
+  const isDavid = (user?.name || "").trim().toLowerCase() === "david";
+  const canApproveBelowCorporate = isSuperAdmin && isDavid;
   const banking = getBankingDetails();
   const utils = trpc.useUtils();
 
@@ -801,8 +806,8 @@ export default function OrdersPage() {
           }
         }
       }
-      if (belowItems.length > 0 && !(isSuperAdmin && adminOverride)) {
-        return { valid: false, error: `PRICE BELOW CORPORATE FLOOR:\n${belowItems.join("\n")}\n\nSuper admin approval required.` };
+      if (belowItems.length > 0 && !(canApproveBelowCorporate && adminOverride)) {
+        return { valid: false, error: `PRICE BELOW CORPORATE FLOOR:\n${belowItems.join("\n")}\n\nOnly David (Super Admin) can approve below-corporate pricing. Adjust the price to the corporate floor or contact David.` };
       }
     }
 
@@ -1400,7 +1405,7 @@ export default function OrdersPage() {
       {/* TAB1 explainer */}
       {queueTab === "approval" && viewFilter === "all" && (
         <div className="p-3 rounded-lg text-xs" style={{ backgroundColor: "rgba(245, 158, 11, 0.08)", border: "1px solid rgba(245, 158, 11, 0.3)", color: "#F59E0B" }}>
-          <AlertTriangle className="w-3 h-3 inline mr-1" />Orders with below-corporate pricing or a Super Admin override used at placement. Review them here before they move to picking.
+          <AlertTriangle className="w-3 h-3 inline mr-1" />Orders with below-corporate pricing or a Super Admin override used at placement. Only David (Super Admin) can approve below-corporate pricing. Review them here before they move to picking.
         </div>
       )}
 
@@ -2074,6 +2079,22 @@ export default function OrdersPage() {
                   }
                 }
                 if (belowItems.length === 0 && blockingReasons.length === 0) return null;
+                // BELOW-CORPORATE: David-only approval. Other super admins get a hard
+                // block with NO override checkbox — adjust the price or contact David.
+                if (belowItems.length > 0 && !isDavid) {
+                  return (
+                    <div className="p-3 rounded-lg text-sm" style={{ backgroundColor: "rgba(239, 68, 68, 0.08)", border: "1px solid rgba(239, 68, 68, 0.2)" }}>
+                      <div className="flex items-start gap-2">
+                        <AlertTriangle className="w-4 h-4 text-[#EF4444] flex-shrink-0 mt-0.5" />
+                        <div className="text-[#EF4444]">
+                          <strong>PRICE BELOW CORPORATE FLOOR — approval restricted</strong>
+                          <div className="text-xs mt-1 opacity-80">{belowItems.join(" | ")}</div>
+                          <div className="text-xs mt-1 opacity-80">Only David (Super Admin) can approve below-corporate pricing. Adjust the price to the corporate floor or contact David.</div>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                }
                 return (
                   <div className="p-3 rounded-lg text-sm" style={{ backgroundColor: "rgba(245, 158, 11, 0.08)", border: "1px solid rgba(245, 158, 11, 0.3)" }}>
                     <div className="flex items-start gap-2 mb-2">

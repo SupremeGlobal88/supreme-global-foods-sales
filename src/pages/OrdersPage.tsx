@@ -12,6 +12,7 @@ import {
   Shield,
 } from "lucide-react";
 import PickingView from "./PickingView";
+import DeliveryView from "./DeliveryView";
 
 // Ref for sample quantity override — updated synchronously in startEditOrder
 const sampleOverrideRef = { current: false };
@@ -969,7 +970,7 @@ export default function OrdersPage() {
   }
 
   function getCustomer(order: any) {
-    return (customers || []).find((c) => c.id === order.customerId);
+    return (customers || []).find((c: any) => c.id === order.customerId);
   }
 
   function printPickingSlip(order: any) {
@@ -1343,6 +1344,12 @@ export default function OrdersPage() {
   // orders page — it lists orders in Picking with tick-off items and NO pricing.
   if (user?.role === "picker") {
     return <PickingView />;
+  }
+
+  // DRIVER ROLE: delivery staff see the Phase 3 delivery view instead of the
+  // orders page — orders in Ready, customer signature + photos on delivery.
+  if (user?.role === "driver") {
+    return <DeliveryView />;
   }
 
   // Warning banner: show open orders for the selected customer

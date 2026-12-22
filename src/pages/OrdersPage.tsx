@@ -873,7 +873,7 @@ export default function OrdersPage() {
     if (!check.valid) { alert(check.error); return; }
     const validItems = formData.items.filter((i) => Number(i.stockItemId) > 0 && Number(i.quantity) > 0);
     // CRITICAL FIX: Coerce IDs to numbers because Firebase returns them as strings.
-    // tRPC Zod schema expects numbers; without coercion, the client-side validation
+    // tRPC Zod schema expects numbers; without coercion, client-side validation
     // fails silently (no onError), making the Place Order button appear to do nothing.
     const payload: any = {
       customerId: Number(formData.customerId) || 0,
@@ -1179,7 +1179,7 @@ export default function OrdersPage() {
   .terms-title { font-size: 11px; font-weight: bold; color: ${cfg.documentColor}; text-transform: uppercase; letter-spacing: 1px; margin-bottom: 6px; }
   .terms-text { font-size: 10px; color: #666; line-height: 1.5; }
   .footer { margin-top: 16px; text-align: center; font-size: 10px; color: #999; border-top: 1px solid #e0e0e0; padding-top: 10px; }
-  .banking { margin-size: 12px; padding: 10px; background: #fafafa; border-radius: 6px; border: 1px solid #e0e0e0; }
+  .banking { margin-top: 12px; padding: 10px; background: #fafafa; border-radius: 6px; border: 1px solid #e0e0e0; }
   .banking-title { font-size: 11px; font-weight: bold; color: ${cfg.documentColor}; text-transform: uppercase; letter-spacing: 1px; margin-bottom: 6px; }
   .banking-row { display: grid; grid-template-columns: 120px 1fr; font-size: 11px; padding: 2px 0; }
   .banking-label { color: #888; }
@@ -1188,7 +1188,7 @@ export default function OrdersPage() {
   <div class="header">
     <img class="logo-img" src="${logoUrl}" onerror="this.style.display='none';document.getElementById('logo-fb').style.display='block'" />
     <div id="logo-fb" class="logo-fallback">${cfg.name}</div>
-    <div class="subtitle">${cfg.address.street}, ${cfg.address.city}, ${cfg.address.province}</div>
+    <div class="subtitle">${cfg.address.street}, ${cfg.address.city}, ${cfg.address.province} ${cfg.address.postalCode}</div>
     <div class="subtitle">${cfg.contact.email} &middot; Tel: ${cfg.contact.phone}</div>
   </div>
   <div class="doc-title">QUOTATION</div>

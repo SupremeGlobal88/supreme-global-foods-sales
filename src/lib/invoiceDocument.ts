@@ -9,7 +9,22 @@ import { getAllOrders } from "./dataService";
  * door (driver delivery) or at the factory (customer collect) — is embedded on
  * the document as proof of receipt, with the collection/delivery date/time.
  */
+/**
+ * Same branded document, framed for saving as PDF: the window title is the
+ * desired filename, so the print dialog pre-fills "Save as PDF" with e.g.
+ * SGF3141_Supreme_Global_Foods_Signed_Invoice.pdf. Used by the Email flow —
+ * one click downloads the PDF, then the mail client opens with everything
+ * pre-filled (browsers cannot attach files to mailto links).
+ */
+export function downloadSignedInvoicePdf(order: any, invoice: any, customer?: any): void {
+  openInvoiceWindow(order, invoice, customer, true);
+}
+
 export function printBrandedInvoiceDoc(order: any, invoice: any, customer?: any): void {
+  openInvoiceWindow(order, invoice, customer, false);
+}
+
+function openInvoiceWindow(order: any, invoice: any, customer: any | undefined, asPdf: boolean): void {
   const invCompany: CompanyKey = invoice?.invoiceNumber?.startsWith("RC") ? "recircle" : (invoice?.company || order?.company || "sgf");
   const cfg = getCompanyConfig(invCompany);
   // Signature proof: capture happened BEFORE the order reached "delivered",
@@ -164,7 +179,10 @@ export function printBrandedInvoiceDoc(order: any, invoice: any, customer?: any)
 
   const w = window.open("", "_blank");
   if (!w) { alert("Please allow pop-ups to print the invoice."); return; }
-  w.document.write(`<!DOCTYPE html><html><head><title>${cfg.shortName} ${invoice?.invoiceNumber || ""}</title>
+  const title = asPdf
+    ? `${invoice?.invoiceNumber || "invoice"}_Supreme_Global_Foods_Signed_Invoice.pdf`
+    : `${cfg.shortName} ${invoice?.invoiceNumber || ""}`;
+  w.document.write(`<!DOCTYPE html><html><head><title>${title}</title>
       <style>@media print { body { padding: 0; margin: 0; } .page-break { page-break-before: always; } }
       body { font-family: Arial, Helvetica, sans-serif; color: #333; max-width: 210mm; margin: 0 auto; font-size: 11px; line-height: 1.4; }</style></head>
       <body>${copy("CUSTOMER COPY", false)}<div class="page-break"></div>${copy("OFFICE COPY", true)}

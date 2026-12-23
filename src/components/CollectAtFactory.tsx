@@ -3,6 +3,7 @@ import { trpc } from "@/providers/trpc";
 import { reloadFromStorage } from "@/lib/dataService";
 import { pushOrder } from "@/lib/firebaseSync";
 import { Camera, CheckCircle, Pencil, Warehouse, X } from "lucide-react";
+import SendInvoiceBox from "@/components/SendInvoiceBox";
 
 /**
  * COLLECT AT FACTORY (v2.14.0) — ready orders the customer collects at the
@@ -14,6 +15,7 @@ export default function CollectAtFactorySection({ orders, getCustomer, invoiceFo
   const utils = trpc.useUtils();
   const updateOrder = trpc.order.update.useMutation();
   const [collectingFor, setCollectingFor] = useState<any | null>(null);
+  const [justCollected, setJustCollected] = useState<any | null>(null);
   const [collectSigData, setCollectSigData] = useState<string | null>(null);
   const [collectPhoto, setCollectPhoto] = useState<string | null>(null);
   const [collectBusy, setCollectBusy] = useState(false);
@@ -128,6 +130,7 @@ export default function CollectAtFactorySection({ orders, getCustomer, invoiceFo
       try { await pushOrder({ ...collectingFor, ...payload }); } catch (e: any) { console.warn("[collect] push:", e?.message); }
       try { await utils.order.list.invalidate(); } catch {}
       try { reloadFromStorage(["sgf_orders"]); } catch {}
+      setJustCollected({ ...collectingFor, ...payload });
       setCollectingFor(null);
       setCollectSigData(null);
       setCollectPhoto(null);
@@ -140,15 +143,17 @@ export default function CollectAtFactorySection({ orders, getCustomer, invoiceFo
     }
   }
 
-  if (!orders || orders.length === 0) return null;
+  if ((!orders || orders.length === 0) && !justCollected) return null;
   return (
     <div style={{ borderTop: "1px solid #18191A" }}>
+      {orders && orders.length > 0 && (
       <div className="px-4 py-3 flex items-center gap-2" style={{ backgroundColor: "rgba(99,102,241,0.05)" }}>
         <Warehouse className="w-4 h-4" style={{ color: "#A5B4FC" }} />
         <span className="text-xs font-body font-semibold" style={{ color: "#A5B4FC" }}>Collect at factory ({orders.length})</span>
         <span className="text-[10px] font-body ml-auto" style={{ color: "#5A5B5C" }}>Customer signs on collection</span>
       </div>
-      {orders.map((o: any) => {
+      )}
+      {orders && orders.length > 0 && orders.map((o: any) => {
         const cust = getCustomer(o.customerId);
         const inv = invoiceFor(o.id);
         return (
@@ -183,6 +188,23 @@ export default function CollectAtFactorySection({ orders, getCustomer, invoiceFo
         );
       })}
 
+      {/* v2.14.1 — after the customer signs, offer to send their invoice for
+          payment (WhatsApp / email / PDF). Shows even after the order leaves
+          the collect list (it is now delivered). */}
+      {justCollected && (
+        <div className="mx-4 my-3 p-3 rounded-md" style={{ backgroundColor: "rgba(99,102,241,0.07)", border: "1px solid rgba(99,102,241,0.35)" }}>
+          <div className="flex items-center justify-between mb-1">
+            <span className="text-xs font-body font-semibold" style={{ color: "#A5B4FC" }}>
+              Collected — {justCollected.orderNumber} · {getCustomer(justCollected.customerId)?.name || justCollected.customerName || "customer"}
+            </span>
+            <button type="button" onClick={() => setJustCollected(null)} className="cursor-pointer" style={{ color: "#5A5B5C" }} title="Dismiss">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          <SendInvoiceBox order={justCollected} customer={getCustomer(justCollected.customerId)} />
+        </div>
+      )}
+
       {/* Signature pad for customer collect-at-factory confirmation */}
       {collectingFor && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4" style={{ backgroundColor: "rgba(0,0,0,0.7)" }}>
@@ -214,7 +236,7 @@ export default function CollectAtFactorySection({ orders, getCustomer, invoiceFo
             <input ref={collectPhotoRef} type="file" accept="image/*" capture="environment" className="hidden" onChange={(e) => handleCollectPhoto(e.target.files?.[0])} />
             {collectPhoto && (
               <div className="mt-3">
-                <img src={collectPhoto} alt="Collection" className="rounded-md object-cover w-full" style={{ maxHeight: 160, border: "1px solid #2A2B2C" }} />
+                <img src={collectPhoto} alt="Collection" onClick={() => window.open(collectPhoto, "_blank")} className="rounded-md object-cover w-full cursor-pointer" style={{ maxHeight: 160, border: "1px solid #2A2B2C" }} title="Click to open full size" />
               </div>
             )}
             <div className="flex gap-2 mt-4">

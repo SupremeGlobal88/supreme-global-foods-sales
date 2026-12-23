@@ -64,7 +64,9 @@ export default function PickingView() {
         pickedAt: picked ? new Date().toISOString() : null,
         pickedBy: picked ? (user?.name || "") : null,
       };
-      all[idx] = { ...all[idx], items, updatedAt: new Date().toISOString() };
+      // Script (Cluster 2): the office queue shows when picking started.
+      const pickStart = all[idx].pickingStartedAt ? {} : { pickingStartedAt: new Date().toISOString(), pickingStartedBy: user?.name || "" };
+      all[idx] = { ...all[idx], ...pickStart, items, updatedAt: new Date().toISOString() };
       localStorage.setItem("sgf_orders", JSON.stringify(all));
       reloadFromStorage(["sgf_orders"]);
       try { await pushOrder(all[idx]); } catch (e: any) { console.warn("[PickingView] Firebase push:", e?.message); }
@@ -76,10 +78,27 @@ export default function PickingView() {
   }
 
   /** Ready is only available once every item is ticked — enforced here and by
-   *  disabling the button, so a half-picked order can never go to the truck. */
-  function markReady(order: any) {
+   *  disabling the button, so a half-picked order can never go to the truck.
+   *  Also stamps pickingCompletedAt so the office queue shows when picking
+   *  finished (script Cluster 2). */
+  async function markReady(order: any) {
     const items = order.items || [];
     if (items.length === 0 || items.some((it: any) => !it.picked)) return;
+    try {
+      const raw = localStorage.getItem("sgf_orders");
+      const all: any[] = raw ? JSON.parse(raw) : [];
+      const idx = all.findIndex((o: any) => o.id == order.id);
+      if (idx >= 0) {
+        all[idx] = { ...all[idx], status: "ready", pickingCompletedAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
+        localStorage.setItem("sgf_orders", JSON.stringify(all));
+        reloadFromStorage(["sgf_orders"]);
+        try { await pushOrder(all[idx]); } catch (e: any) { console.warn("[PickingView] Firebase push:", e?.message); }
+        window.dispatchEvent(new CustomEvent("firebaseDataReceived", { detail: { type: "orders", count: 1 } }));
+        await utils.order.list.invalidate();
+        await utils.order.getStats.invalidate();
+        return;
+      }
+    } catch (e: any) { console.warn("[PickingView] markReady:", e?.message); }
     updateStatus.mutate({ id: order.id, status: "ready" });
   }
 

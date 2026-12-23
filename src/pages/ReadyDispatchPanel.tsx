@@ -96,7 +96,10 @@ export default function ReadyDispatchPanel() {
       const raw = localStorage.getItem("sgf_orders");
       const allOrders: any[] = raw ? JSON.parse(raw) : [];
       const idx = allOrders.findIndex((o: any) => o.id == order.id);
-      if (idx < 0) return;
+      if (idx < 0) {
+        alert("Could not find this order in the local store to attach the photo. Refresh the page and try again.");
+        return;
+      }
       const nowIso = new Date().toISOString();
       allOrders[idx] = { ...allOrders[idx], dispatchPhoto: dataUrl, dispatchPhotoAt: nowIso, updatedAt: nowIso };
       localStorage.setItem("sgf_orders", JSON.stringify(allOrders));
@@ -179,7 +182,13 @@ export default function ReadyDispatchPanel() {
       ``,
       `Your Supreme Global Foods order ${order.orderNumber} (invoice ${inv?.invoiceNumber}) is ON ROUTE for delivery today.`,
     ];
-    if (order.paymentTerms === "cod") {
+    // COD line only for real COD orders: samples / zero-value orders must
+    // never ask the customer for cash (was sending "R 0,00" for samples).
+    const isCodOrder =
+      order.paymentTerms === "cod" &&
+      order.orderType !== "sample" &&
+      Number(order.total || 0) > 0;
+    if (isCodOrder) {
       lines.push(`Please have R ${Number(order.total || 0).toLocaleString("en-ZA", { minimumFractionDigits: 2 })} ready for the driver.`);
     }
     lines.push(``, `— Supreme Global Foods`);
@@ -228,7 +237,7 @@ export default function ReadyDispatchPanel() {
           <div>
             <div className="font-mono-data text-sm" style={{ color: "#D4A843" }}>{currentStop.orderNumber}</div>
             <div className="font-body font-semibold text-white text-sm">{getCustomer(currentStop.customerId)?.name || currentStop.customerName || "N/A"}</div>
-            <div className="text-[10px] text-[#8A8B8C] font-body">Invoice {invoiceFor(currentStop.id)?.invoiceNumber} &middot; {currentStop.paymentTerms === "cod" ? `COD R ${Number(currentStop.total || 0).toLocaleString("en-ZA", { minimumFractionDigits: 2 })}` : "account"}</div>
+            <div className="text-[10px] text-[#8A8B8C] font-body">Invoice {invoiceFor(currentStop.id)?.invoiceNumber} &middot; {currentStop.paymentTerms === "cod" && currentStop.orderType !== "sample" && Number(currentStop.total || 0) > 0 ? `COD R ${Number(currentStop.total || 0).toLocaleString("en-ZA", { minimumFractionDigits: 2 })}` : currentStop.orderType === "sample" ? "sample — no charge" : "account"}</div>
           </div>
           <div className="flex gap-2 flex-wrap">
             <button type="button" onClick={() => notifyWhatsApp(currentStop)} className="btn-secondary text-xs" style={{ borderColor: "rgba(37,211,102,0.3)", color: "#25D366" }}><MessageCircle className="w-3 h-3" /> Send WhatsApp</button>
@@ -268,7 +277,7 @@ export default function ReadyDispatchPanel() {
                 <div className="font-mono-data text-xs" style={{ color: "#D4A843" }}>{o.orderNumber}{isSample && <span className="ml-2 status-badge text-[10px]" style={{ backgroundColor: "rgba(212,168,67,0.15)", color: "#D4A843" }}><FlaskConical className="w-3 h-3 inline" /> SAMPLE</span>}</div>
                 <div className="text-xs text-[#E8E8E9] font-body">{cust?.name || o.customerName || "N/A"}</div>
                 <div className="text-[10px] text-[#8A8B8C] font-body">
-                  {o.deliveryDate ? new Date(o.deliveryDate + "T00:00:00").toLocaleDateString("en-ZA") : "no delivery date"}
+                  {o.deliveryDate ? new Date(o.deliveryDate + "T00:00:00"toLocaleDateString("en-ZA") : "no delivery date"}
                   {!isSample && ` · R ${Number(o.total || 0).toLocaleString("en-ZA", { minimumFractionDigits: 2 })}`}
                   {o.paymentTerms === "cod" && !isSample ? " · COD" : ""}
                 </div>
@@ -281,12 +290,16 @@ export default function ReadyDispatchPanel() {
                   <button
                     type="button"
                     disabled={photoBusyId !== null}
-                    onClick={() => { photoTargetRef.current = o; photoFileRef.current?.click(); }}
+                    onClick={() => {
+                      photoTargetRef.current = o;
+                      // Small delay ensures the ref click registers on all devices
+                      setTimeout(() => photoFileRef.current?.click(), 50);
+                    }}
                     className="rounded-md flex flex-col items-center justify-center cursor-pointer"
-                    style={{ width: 44, height: 44, border: "2px dashed #2A2B2C", color: "#8A8B8C", opacity: photoBusyId !== null ? 0.5 : 1 }}
+                    style={{ width: 44, height: 44, border: "2px dashed #2A2B2C", color: photoBusyId === o.id ? "#D4A843" : "#8A8B8C", opacity: photoBusyId !== null && photoBusyId !== o.id ? 0.5 : 1 }}
                     title="Take photo of this order (linked to invoice)"
                   >
-                    <Camera className="w-4 h-4" />
+                    {photoBusyId === o.id ? <span className="text-[8px] font-body">Saving…</span> : <Camera className="w-4 h-4" />}
                   </button>
                 )}
               </div>

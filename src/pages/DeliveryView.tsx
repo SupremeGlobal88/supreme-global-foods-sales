@@ -27,6 +27,9 @@ import {
  *  - confirm writes deliveredAt/deliveredBy/signature/photos/checkIn/issue
  *    onto the order via the SAME cloud path as the tRPC mutations
  *    (localStorage sgf_orders -> pushOrder -> reloadFromStorage -> event).
+ *  - Samples and customer-collect orders never appear here — samples are
+ *    handled by the sales rep (Samples tab) and customer-collect orders are
+ *    handed over at the factory.
  */
 
 const MAX_PHOTOS = 3;
@@ -225,10 +228,11 @@ export default function DeliveryView() {
   const { data: customers } = trpc.customer.search.useQuery({ query: " " });
 
   const all = (orders || []) as any[];
-  // Samples are collected by the sales rep (Samples tab) — they never appear
-  // on the driver's trip sheet, need no route and get no customer signature.
+  // Samples are collected by the sales rep (Samples tab) and customer-collect
+  // orders are handed over at the factory — neither ever appears on the
+  // driver's trip sheet, needs a route or gets a customer signature here.
   const readyOrders = all
-    .filter((o: any) => o.orderType !== "quote" && o.orderType !== "sample" && o.status === "ready")
+    .filter((o: any) => o.orderType !== "quote" && o.orderType !== "sample" && o.collectionMethod !== "customer_collect" && o.status === "ready")
     .sort((a: any, b: any) => {
       const da = a.deliveryDate ? new Date(a.deliveryDate + "T00:00:00").getTime() : Number.MAX_SAFE_INTEGER;
       const db = b.deliveryDate ? new Date(b.deliveryDate + "T00:00:00").getTime() : Number.MAX_SAFE_INTEGER;

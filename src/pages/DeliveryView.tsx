@@ -3,6 +3,7 @@ import { trpc } from "@/providers/trpc";
 import { useAuth } from "@/hooks/useAuth";
 import { reloadFromStorage } from "@/lib/dataService";
 import { pushOrder } from "@/lib/firebaseSync";
+import { recordDeliveryException } from "@/lib/factoryScenarios";
 import {
   Truck, CheckCircle, MapPin, Phone, Camera, X, PenLine,
   Calendar, Banknote, Package, FlaskConical, FileText, Navigation,
@@ -163,6 +164,7 @@ export default function DeliveryView() {
   const [geoBusy, setGeoBusy] = useState(false);
   const [checkedIn, setCheckedIn] = useState<{ lat: number; lng: number; at: string; distanceKm: number | null } | null>(null);
   const [issueType, setIssueType] = useState<string>("");
+  const [exceptionBusy, setExceptionBusy] = useState(false);
   // CLUSTER 4 — signature -> automatic email + WhatsApp to the customer
   const [deliveryNotice, setDeliveryNotice] = useState<{ order: any; customer: any } | null>(null);
   // CLUSTER 4 — cash-up & seals: customer seals the money bag with a free-typed
@@ -349,6 +351,29 @@ export default function DeliveryView() {
     } finally {
       setBusy(false);
     }
+  }
+
+  /** ITEM 7 — report a delivery exception INSTEAD of delivering (refused /
+   *  damaged / short / partial). The order leaves the trip sheet and moves to
+   *  an exception state for the office to resolve — nothing is auto-returned. */
+  async function reportException(order: any) {
+    if (!issueType) { alert("Select the issue type first (e.g. Refused, Damaged)."); return; }
+    const typeLabel = { short: "Short delivery", damaged: "Damaged goods", refused: "Delivery refused", partial: "Partial delivery", other: "Other issue" }[issueType] || "Issue";
+    if (!confirm(`Report ${typeLabel} on ${order.orderNumber}? The order will leave your trip sheet and go to the office to resolve.`)) return;
+    setExceptionBusy(true);
+    const res = await recordDeliveryException(order.id, {
+      type: issueType,
+      note: note || "",
+      photos: photos || [],
+      checkIn: checkedIn || null,
+    }, user?.name || "driver");
+    setExceptionBusy(false);
+    if (res.ok) {
+      resetForm();
+      try { await utils.order.list.invalidate(); } catch {}
+      try { await utils.order.getStats.invalidate(); } catch {}
+    }
+    alert(res.message);
   }
 
   // CLUSTER 4 — delivery confirmation text for the customer (email + WhatsApp)
@@ -684,6 +709,23 @@ export default function DeliveryView() {
                           {busy ? "Saving..." : "Confirm Delivery"}
                         </button>
                         <button type="button" disabled={busy} onClick={resetForm} className="btn-secondary">Cancel</button>
+                      </div>
+
+                      {/* ITEM 7 — exception path: refused / damaged / short / partial.
+                          The order leaves the trip sheet; the office resolves it.
+                          Exceptions never auto-create returns. */}
+                      <div className="flex items-center gap-2 mt-3 flex-wrap">
+                        <button
+                          type="button"
+                          disabled={exceptionBusy}
+                          onClick={() => reportException(order)}
+                          className="btn-secondary text-xs"
+                          style={exceptionBusy ? { opacity: 0.6, borderColor: "rgba(239,68,68,0.4)", color: "#EF4444" } : { borderColor: "rgba(239,68,68,0.4)", color: "#EF4444" }}
+                        >
+                          <AlertTriangle className="w-3 h-3" />
+                          {exceptionBusy ? "Saving..." : "Report Exception (no delivery)"}
+                        </button>
+                        <span className="text-[10px] text-[#8A8B8C] font-body">issue type + optional photos — no customer signature needed for a refusal</span>
                       </div>
                     </>
                   )}

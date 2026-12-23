@@ -1,0 +1,491 @@
+import { reloadFromStorage, generateInvoiceForOrder } from "./dataService";
+import { pushOrder, pushProducts, pushInvoice, pushAudit } from "./firebaseSync";
+
+/**
+ * FACTORY SCENARIOS + RETURNS — additive business flows (script v5 / 2027)
+ *
+ * SCENARIO 1 — ORDER AMENDMENT AFTER PICKING HAS STARTED
+ *   The picker amends item quantities with a reason. Stock is adjusted by the
+ *   delta (both directions), the order totals are recalculated, and if an
+ *   invoice already exists it is updated with the new totals and the balance
+ *   is recalculated (generateInvoiceForOrder is the script's "change
+ *   function" — customer statements rebalance from the invoice balance).
+ *   The amendment lands as `amendment.status = "pending"` and the OFFICE
+ *   confirms it (confirmAmendment) — per the script the office must confirm
+ *   with all details visible.
+ *
+ * SCENARIO 3 — SHORT STOCK AT PICKING
+ *   The picker reports ordered vs available qty per item. No automatic stock
+ *   change — the office corrects SOH manually (per the script). Reports are
+ *   stored on the order (`shortStockReports`) and reviewed office-side.
+ *
+ * Q6 — RETURNS & EXCHANGES
+ *   Returned goods go to a HOLDING AREA (product.holdingQty) — never straight
+ *   back into sellable stock. The office reviews holding and either returns
+ *   goods to sellable or discards them. A credit note (RC invoice, balanceDue
+ *   0) is issued automatically and linked to the order.
+ *
+ * Q7 — buildOrderTrail() renders the full lifecycle (captured → picking →
+ *   ready → delivered/collected → invoiced → paid) for the traceability view.
+ *
+ * Everything here is additive: new fields on existing records, no migrations,
+ * no changes to existing handlers.
+ */
+
+// ---------- low-level store helpers (same direct-write pattern as the app) ----------
+
+function readStore(key: string): any[] {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : [];
+  } catch {
+    return [];
+  }
+}
+function writeStore(key: string, value: any[]) {
+  localStorage.setItem(key, JSON.stringify(value));
+}
+
+function notifyOrdersChanged() {
+  try {
+    window.dispatchEvent(new CustomEvent("firebaseDataReceived", { detail: { type: "orders", count: 1 } }));
+  } catch {}
+}
+
+async function audit(action: string, entityType: string, entityId: any, details: string, userName: string) {
+  try {
+    const entry = {
+      id: Date.now() + Math.random(),
+      action,
+      entityType,
+      entityId: String(entityId),
+      details,
+      userName,
+      createdAt: new Date().toISOString(),
+    };
+    const log = readStore("sgf_auditLog");
+    log.unshift(entry);
+    writeStore("sgf_auditLog", log);
+    await pushAudit(entry);
+  } catch (e: any) {
+    console.warn("[factoryScenarios] audit:", e?.message);
+  }
+}
+
+function findOrder(orderId: any) {
+  const all = readStore("sgf_orders");
+  const idx = all.findIndex((o: any) => o.id == orderId);
+  return { all, idx, order: idx >= 0 ? all[idx] : null };
+}
+
+function round2(n: number) {
+  return Math.round(n * 100) / 100;
+}
+
+// ---------- SCENARIO 1 — amendment after picking started ----------
+
+export interface AmendChange {
+  itemIndex: number;
+  newQty: number;
+}
+
+/**
+ * Amend item quantities on an order whose picking has started.
+ * - stock adjusted by the unit delta (both directions)
+ * - item line totals + order subtotal/VAT/total recalculated
+ * - if an invoice exists it is updated and its balance recalculated
+ *   (customer statement rebalance flows from the invoice balance)
+ * - amendment stored as pending for office confirmation
+ */
+export async function amendOrderAfterPicking(
+  orderId: any,
+  changes: AmendChange[],
+  reason: string,
+  byUser: string
+): Promise<{ ok: boolean; message: string }> {
+  try {
+    const { all, idx, order } = findOrder(orderId);
+    if (!order) return { ok: false, message: "Order not found — try again in a moment." };
+    const items = [...(order.items || [])];
+    const applied: any[] = [];
+    let subtotal = 0;
+
+    for (const ch of changes) {
+      const it = items[ch.itemIndex];
+      if (!it) continue;
+      const oldQty = Number(it.quantity) || 0;
+      const newQty = Number(ch.newQty);
+      if (!Number.isFinite(newQty) || newQty < 0) return { ok: false, message: "Quantities must be zero or more." };
+      if (newQty === oldQty) continue;
+      const conversion = Number(it.conversion) || 1;
+      const unitPrice = Number(it.unitPrice) || 0;
+      const oldLineTotal = Number(it.lineTotal) || round2(unitPrice * oldQty);
+      const newLineTotal = round2(unitPrice * newQty);
+      items[ch.itemIndex] = { ...it, quantity: newQty, lineTotal: newLineTotal };
+      applied.push({
+        productName: it.productName || "Unknown product",
+        oldQty,
+        newQty,
+        oldLineTotal,
+        newLineTotal,
+        deltaUnits: round2((newQty - oldQty) * conversion),
+      });
+    }
+    if (applied.length === 0) return { ok: false, message: "Nothing changed — enter at least one different quantity." };
+
+    // Recalculate order totals with the same VAT rate the order already carries.
+    for (const it of items) subtotal = round2(subtotal + (Number(it.lineTotal) || 0));
+    const oldSubtotal = Number(order.subtotal) || 0;
+    const vatRate = oldSubtotal > 0 && Number(order.vatAmount) ? (Number(order.vatAmount) / oldSubtotal) : 0.15;
+    const vatAmount = round2(subtotal * vatRate);
+    const total = round2(subtotal + vatAmount);
+
+    // Stock adjustment by the unit delta (negative delta restores stock),
+    // matched back to the ORIGINAL item snapshot (items[] is already mutated).
+    const products = readStore("sgf_products");
+    const productsById: Record<any, any> = {};
+    for (const p of products) productsById[p.id] = p;
+    const originalItems = order.items || [];
+    for (const a of applied) {
+      const orig = originalItems.find((o: any) => o.productName === a.productName && Number(o.quantity) === a.oldQty);
+      const prod = orig ? productsById[orig.stockItemId] : null;
+      if (!prod) continue;
+      const deltaUnits = round2((a.newQty - a.oldQty) * (Number(orig.conversion) || 1));
+      prod.quantity = round2((Number(prod.quantity) || 0) - deltaUnits);
+    }
+    writeStore("sgf_products", products);
+
+    const nowIso = new Date().toISOString();
+    all[idx] = {
+      ...order,
+      items,
+      subtotal,
+      vatAmount,
+      total,
+      amendment: {
+        at: nowIso,
+        by: byUser,
+        reason: reason || "No reason given",
+        status: "pending",
+        changes: applied,
+        invoiceNumber: null as string | null,
+      },
+      updatedAt: nowIso,
+    };
+    writeStore("sgf_orders", all);
+    reloadFromStorage(["sgf_orders", "sgf_products"]);
+
+    try { await pushOrder(all[idx]); } catch (e: any) { console.warn("[factoryScenarios] push order:", e?.message); }
+    try { await pushProducts(products); } catch (e: any) { console.warn("[factoryScenarios] push stock:", e?.message); }
+
+    // Invoice + statement rebalance — only when an invoice already exists;
+    // otherwise the office generates the invoice later as normal.
+    const invoices = readStore("sgf_invoices");
+    const existing = invoices.find((inv: any) => inv.orderId == orderId && inv.status !== "cancelled");
+    if (existing) {
+      try {
+        const invNo = generateInvoiceForOrder(Number(orderId));
+        all[idx] = { ...all[idx], amendment: { ...all[idx].amendment, invoiceNumber: invNo } };
+        writeStore("sgf_orders", all);
+        reloadFromStorage(["sgf_orders"]);
+      } catch (e: any) {
+        console.warn("[factoryScenarios] invoice rebalance:", e?.message);
+      }
+    }
+
+    notifyOrdersChanged();
+    const delta = round2(total - (Number(order.total) || 0));
+    await audit("AMEND", "order", orderId,
+      `Order ${order.orderNumber || orderId} amended after picking started by ${byUser}: ${applied.map((a: any) => `${a.productName} ${a.oldQty}→${a.newQty}`).join("; ")}. New total R ${total.toFixed(2)} (${delta >= 0 ? "+" : ""}R ${delta.toFixed(2)}). Invoice${existing ? " rebalanced" : " not yet issued"}. Awaiting office confirmation.`,
+      byUser);
+    return { ok: true, message: `Amendment recorded. New total R ${total.toFixed(2)} (${delta >= 0 ? "+" : ""}R ${delta.toFixed(2)}). The office must confirm this amendment.` };
+  } catch (e: any) {
+    console.warn("[factoryScenarios] amend:", e?.message);
+    return { ok: false, message: "The amendment could not be saved — please try again." };
+  }
+}
+
+/** Office confirmation of a pending amendment (script: office confirms with details). */
+export async function confirmAmendment(orderId: any, byUser: string): Promise<boolean> {
+  try {
+    const { all, idx, order } = findOrder(orderId);
+    if (!order || !order.amendment || order.amendment.status !== "pending") return false;
+    all[idx] = { ...order, amendment: { ...order.amendment, status: "confirmed", confirmedAt: new Date().toISOString(), confirmedBy: byUser }, updatedAt: new Date().toISOString() };
+    writeStore("sgf_orders", all);
+    reloadFromStorage(["sgf_orders"]);
+    try { await pushOrder(all[idx]); } catch (e: any) { console.warn("[factoryScenarios] push:", e?.message); }
+    notifyOrdersChanged();
+    await audit("AMEND_CONFIRM", "order", orderId, `Office confirmed the amendment on order ${order.orderNumber || orderId}.`, byUser);
+    return true;
+  } catch (e: any) {
+    console.warn("[factoryScenarios] confirm amendment:", e?.message);
+    return false;
+  }
+}
+
+// ---------- SCENARIO 3 — short stock report at picking ----------
+
+export interface ShortStockItem {
+  itemIndex: number;
+  availableQty: number;
+}
+
+/** Picker reports ordered vs available. SOH is corrected manually office-side. */
+export async function reportShortStock(
+  orderId: any,
+  items: ShortStockItem[],
+  byUser: string
+): Promise<{ ok: boolean; message: string }> {
+  try {
+    const { all, idx, order } = findOrder(orderId);
+    if (!order) return { ok: false, message: "Order not found — try again in a moment." };
+    const reported: any[] = [];
+    for (const s of items) {
+      const it = (order.items || [])[s.itemIndex];
+      if (!it) continue;
+      const orderedQty = Number(it.quantity) || 0;
+      const availableQty = Number(s.availableQty);
+      if (!Number.isFinite(availableQty) || availableQty < 0 || availableQty > orderedQty) {
+        return { ok: false, message: `Available qty for ${it.productName || "an item"} must be between 0 and the ordered qty (${orderedQty}).` };
+      }
+      if (availableQty === orderedQty) continue;
+      reported.push({
+        stockItemId: it.stockItemId,
+        productName: it.productName || "Unknown product",
+        orderedQty,
+        availableQty,
+        shortQty: round2(orderedQty - availableQty),
+        unitLabel: it.unitLabel || null,
+      });
+    }
+    if (reported.length === 0) return { ok: false, message: "Report at least one item that is short." };
+    const report = {
+      id: Date.now() + Math.random(),
+      at: new Date().toISOString(),
+      by: byUser,
+      items: reported,
+      status: "open" as "open" | "reviewed",
+    };
+    all[idx] = { ...order, shortStockReports: [...(order.shortStockReports || []), report], updatedAt: new Date().toISOString() };
+    writeStore("sgf_orders", all);
+    reloadFromStorage(["sgf_orders"]);
+    try { await pushOrder(all[idx]); } catch (e: any) { console.warn("[factoryScenarios] push:", e?.message); }
+    notifyOrdersChanged();
+    await audit("SHORT_STOCK", "order", orderId,
+      `Short stock reported on ${order.orderNumber || orderId} by ${byUser}: ${reported.map((r: any) => `${r.productName} short ${r.shortQty}${r.unitLabel ? " " + r.unitLabel : ""} (have ${r.availableQty}/${r.orderedQty})`).join("; ")}. Office to correct SOH manually.`,
+      byUser);
+    return { ok: true, message: "Short stock reported. The office will correct the stock manually." };
+  } catch (e: any) {
+    console.warn("[factoryScenarios] short stock:", e?.message);
+    return { ok: false, message: "The report could not be saved — please try again." };
+  }
+}
+
+/** Office marks a short-stock report as reviewed. */
+export async function reviewShortStockReport(orderId: any, reportId: number, byUser: string): Promise<boolean> {
+  try {
+    const { all, idx, order } = findOrder(orderId);
+    if (!order) return false;
+    const reports = (order.shortStockReports || []).map((r: any) =>
+      r.id === reportId ? { ...r, status: "reviewed", reviewedAt: new Date().toISOString(), reviewedBy: byUser } : r
+    );
+    all[idx] = { ...order, shortStockReports: reports, updatedAt: new Date().toISOString() };
+    writeStore("sgf_orders", all);
+    reloadFromStorage(["sgf_orders"]);
+    try { await pushOrder(all[idx]); } catch (e: any) { console.warn("[factoryScenarios] push:", e?.message); }
+    notifyOrdersChanged();
+    return true;
+  } catch (e: any) {
+    console.warn("[factoryScenarios] review short stock:", e?.message);
+    return false;
+  }
+}
+
+// ---------- Q6 — returns, holding area, credit notes ----------
+
+export interface ReturnItem {
+  itemIndex: number;
+  qty: number;
+  reason: string;
+}
+
+/**
+ * Record a return on a delivered/collected order:
+ * - goods go to the product HOLDING AREA (holdingQty) — not sellable yet
+ * - a credit note (RC invoice, nothing owed) is issued and linked
+ */
+export async function recordReturn(
+  orderId: any,
+  items: ReturnItem[],
+  byUser: string
+): Promise<{ ok: boolean; message: string; creditNoteNumber?: string }> {
+  try {
+    const { all, idx, order } = findOrder(orderId);
+    if (!order) return { ok: false, message: "Order not found — try again in a moment." };
+    const returned: any[] = [];
+    let creditTotal = 0;
+    for (const r of items) {
+      const it = (order.items || [])[r.itemIndex];
+      if (!it) continue;
+      const qty = Number(r.qty);
+      if (!Number.isFinite(qty) || qty <= 0) return { ok: false, message: "Return quantities must be more than zero." };
+      const unitPrice = Number(it.unitPrice) || 0;
+      returned.push({
+        stockItemId: it.stockItemId,
+        productName: it.productName || "Unknown product",
+        qty,
+        unitLabel: it.unitLabel || null,
+        unitPrice,
+        reason: r.reason || "No reason given",
+      });
+      creditTotal = round2(creditTotal + qty * unitPrice);
+    }
+    if (returned.length === 0) return { ok: false, message: "Select at least one item to return." };
+
+    // Move units into holding (never straight back to sellable).
+    const products = readStore("sgf_products");
+    const nowIso = new Date().toISOString();
+    for (const r of returned) {
+      const prod = products.find((p: any) => p.id == r.stockItemId);
+      if (!prod) continue;
+      const units = r.qty * (Number((order.items || []).find((it: any) => it.stockItemId == r.stockItemId)?.conversion) || 1);
+      prod.holdingQty = round2((Number(prod.holdingQty) || 0) + units);
+      prod.holdingHistory = [
+        ...(prod.holdingHistory || []),
+        { at: nowIso, by: byUser, qty: units, action: "to_holding", orderId, note: `Return on ${order.orderNumber || orderId}` },
+      ];
+    }
+    writeStore("sgf_products", products);
+    try { await pushProducts(products); } catch (e: any) { console.warn("[factoryScenarios] push stock:", e?.message); }
+
+    // Credit note — RC invoice, nothing owed, linked to the order.
+    const invoices = readStore("sgf_invoices");
+    const nextId = invoices.reduce((m: number, i: any) => Math.max(m, Number(i.id) || 0), 0) + 1;
+    const oldSub = Number(order.subtotal) || 0;
+    const vatRate = oldSub > 0 && Number(order.vatAmount) ? (Number(order.vatAmount) / oldSub) : 0.15;
+    const cnVat = round2(creditTotal * vatRate);
+    const creditNoteNumber = `RC-${nowIso.slice(0, 10).replace(/-/g, "")}-${String(nextId).padStart(4, "0")}`;
+    const creditNote = {
+      id: nextId,
+      invoiceNumber: creditNoteNumber,
+      orderId,
+      customerId: order.customerId,
+      customer: order.customerName || null,
+      status: "sent",
+      issueDate: nowIso.slice(0, 10),
+      dueDate: nowIso.slice(0, 10),
+      items: returned.map((r: any) => ({ productName: r.productName, quantity: r.qty, unitPrice: r.unitPrice, lineTotal: round2(r.qty * r.unitPrice) })),
+      subtotal: creditTotal,
+      vatAmount: cnVat,
+      total: round2(creditTotal + cnVat),
+      amountPaid: round2(creditTotal + cnVat),
+      balanceDue: 0,
+      amountOutstanding: 0,
+      creditNote: true,
+      notes: `Credit note for goods returned on order ${order.orderNumber || orderId}. Items held for office review — see Holding Area.`,
+      createdAt: nowIso,
+      createdBy: byUser,
+      updatedAt: nowIso,
+    };
+    invoices.unshift(creditNote);
+    writeStore("sgf_invoices", invoices);
+    try { await pushInvoice(creditNote); } catch (e: any) { console.warn("[factoryScenarios] push credit note:", e?.message); }
+
+    all[idx] = {
+      ...order,
+      returns: [...(order.returns || []), { id: Date.now() + Math.random(), at: nowIso, by: byUser, items: returned, creditNoteNumber }],
+      updatedAt: nowIso,
+    };
+    writeStore("sgf_orders", all);
+    reloadFromStorage(["sgf_orders", "sgf_invoices", "sgf_products"]);
+    try { await pushOrder(all[idx]); } catch (e: any) { console.warn("[factoryScenarios] push order:", e?.message); }
+    notifyOrdersChanged();
+    try { window.dispatchEvent(new CustomEvent("firebaseDataReceived", { detail: { type: "invoices", count: 1 } })); } catch {}
+    await audit("RETURN", "order", orderId,
+      `Return recorded on ${order.orderNumber || orderId} by ${byUser}: ${returned.map((r: any) => `${r.qty}${r.unitLabel ? " " + r.unitLabel : ""} ${r.productName}`).join("; ")}. Goods to HOLDING AREA. Credit note ${creditNoteNumber} (R ${creditNote.total.toFixed(2)}).`,
+      byUser);
+    return { ok: true, message: `Return recorded — goods are in the holding area. Credit note ${creditNoteNumber} issued.`, creditNoteNumber };
+  } catch (e: any) {
+    console.warn("[factoryScenarios] return:", e?.message);
+    return { ok: false, message: "The return could not be saved — please try again." };
+  }
+}
+
+/** Office reviews holding: return goods to sellable stock or discard them. */
+export async function reviewHolding(
+  stockItemId: any,
+  qty: number,
+  action: "to_sellable" | "discard",
+  byUser: string,
+  note?: string
+): Promise<boolean> {
+  try {
+    const products = readStore("sgf_products");
+    const idx = products.findIndex((p: any) => p.id == stockItemId);
+    if (idx < 0) return false;
+    const prod = products[idx];
+    const holding = Number(prod.holdingQty) || 0;
+    const units = Number(qty);
+    if (!Number.isFinite(units) || units <= 0 || units > holding) return false;
+    const nowIso = new Date().toISOString();
+    const updated: any = {
+      ...prod,
+      holdingQty: round2(holding - units),
+      holdingHistory: [
+        ...(prod.holdingHistory || []),
+        { at: nowIso, by: byUser, qty: units, action, note: note || "" },
+      ],
+    };
+    if (action === "to_sellable") {
+      updated.quantity = round2((Number(prod.quantity) || 0) + units);
+    }
+    products[idx] = updated;
+    writeStore("sgf_products", products);
+    reloadFromStorage(["sgf_products"]);
+    try { await pushProducts(products); } catch (e: any) { console.warn("[factoryScenarios] push stock:", e?.message); }
+    await audit(action === "to_sellable" ? "HOLDING_TO_SELLABLE" : "HOLDING_DISCARD", "product", stockItemId,
+      `${units} units of ${prod.name || stockItemId} ${action === "to_sellable" ? "returned to sellable stock" : "discarded from holding"}. Remaining holding: ${updated.holdingQty}.`,
+      byUser);
+    return true;
+  } catch (e: any) {
+    console.warn("[factoryScenarios] review holding:", e?.message);
+    return false;
+  }
+}
+
+// ---------- Q7 — traceability lifecycle ----------
+
+export interface TrailEntry {
+  at: string;
+  label: string;
+  detail: string;
+}
+
+/** Full lifecycle of an order — captured → picking → ready → delivered → invoiced → paid. */
+export function buildOrderTrail(order: any, invoice?: any): TrailEntry[] {
+  const entries: TrailEntry[] = [];
+  const push = (at: any, label: string, detail: string) => {
+    const t = at ? new Date(at) : null;
+    if (t && !isNaN(t.getTime())) entries.push({ at: t.toISOString(), label, detail });
+  };
+  push(order.createdAt, "Order captured", `${order.orderNumber || ""} — ${order.customerName || "customer"}${order.orderType === "sample" ? " (SAMPLE)" : order.orderType === "quote" ? " (QUOTE)" : ""}`);
+  if (order.confirmedAt) push(order.confirmedAt, "Confirmed by office", order.confirmedBy || "");
+  push(order.pickingStartedAt, "Picking started", order.pickingStartedBy || "factory");
+  if (order.amendment) push(order.amendment.at, "Amendment recorded", `${order.amendment.by || ""}: ${(order.amendment.changes || []).map((c: any) => `${c.productName} ${c.oldQty}→${c.newQty}`).join("; ")}${order.amendment.status === "pending" ? " — AWAITING OFFICE CONFIRMATION" : " — confirmed"}`);
+  for (const r of order.shortStockReports || []) push(r.at, "Short stock reported", `${r.by || ""}: ${(r.items || []).map((i: any) => `${i.productName} short ${i.shortQty}`).join("; ")}${r.status === "open" ? " — open" : " — reviewed"}`);
+  if (order.pickingCompletedAt) push(order.pickingCompletedAt, "Picking completed", "");
+  if (order.status === "ready" && order.readyAt) push(order.readyAt, "Ready for delivery", "");
+  if (order.factoryCancel) push(order.factoryCancel.at, "Cancelled — return to barrels", `${(order.factoryCancel.items || []).length} item(s) — ${order.factoryCancel.pickerConfirmedAt ? "picker confirmed return" : "awaiting picker confirmation"}`);
+  if (order.deliveredAt) {
+    push(order.deliveredAt, order.collectionMethod === "customer_collect" ? "Collected by customer at factory" : "Delivered",
+      `${order.deliveredBy || ""}${order.deliveryCheckIn?.lat ? ` · GPS ${Number(order.deliveryCheckIn.lat).toFixed(4)}, ${Number(order.deliveryCheckIn.lng).toFixed(4)}` : ""}${order.collectionMethod === "customer_collect" ? `${order.collectedByName ? ` · collected by ${order.collectedByName}` : ""}${order.collectedByVehicle ? ` (${order.collectedByVehicle})` : ""}` : ""}${order.deliveryIssue ? ` · issue: ${order.deliveryIssue}` : ""}`);
+  }
+  for (const r of order.returns || []) push(r.at, "Return recorded", `${r.by || ""}: ${(r.items || []).map((i: any) => `${i.qty} ${i.productName}`).join("; ")} → holding area · credit note ${r.creditNoteNumber || "—"}`);
+  if (invoice) {
+    push(invoice.issueDate || invoice.createdAt, `Invoice ${invoice.invoiceNumber}`, `R ${Number(invoice.total || 0).toLocaleString("en-ZA", { minimumFractionDigits: 2 })}${invoice.creditNote ? " (CREDIT NOTE)" : ""} — ${invoice.status}${invoice.status === "paid" ? ` · PAID R ${Number(invoice.amountPaid || 0).toLocaleString("en-ZA", { minimumFractionDigits: 2 })}` : Number(invoice.balanceDue) > 0 ? ` · balance R ${Number(invoice.balanceDue).toLocaleString("en-ZA", { minimumFractionDigits: 2 })}` : ""}`);
+  }
+  if (order.sampleCollectedAt) push(order.sampleCollectedAt, "Sample collected at factory", `${order.sampleCollectedBy || ""} (rep)`);
+  if (order.sampleCheckedInAt) push(order.sampleCheckedInAt, "Sample checked in at customer", `${order.sampleCheckedInBy || ""}${order.sampleCheckInGeo ? ` · GPS ${Number(order.sampleCheckInGeo.lat).toFixed(4)}, ${Number(order.sampleCheckInGeo.lng).toFixed(4)}` : ""}`);
+  entries.sort((a, b) => new Date(a.at).getTime() - new Date(b.at).getTime());
+  return entries;
+}

@@ -277,7 +277,7 @@ export default function ReadyDispatchPanel() {
                 <div className="font-mono-data text-xs" style={{ color: "#D4A843" }}>{o.orderNumber}{isSample && <span className="ml-2 status-badge text-[10px]" style={{ backgroundColor: "rgba(212,168,67,0.15)", color: "#D4A843" }}><FlaskConical className="w-3 h-3 inline" /> SAMPLE</span>}</div>
                 <div className="text-xs text-[#E8E8E9] font-body">{cust?.name || o.customerName || "N/A"}</div>
                 <div className="text-[10px] text-[#8A8B8C] font-body">
-                  {o.deliveryDate ? new Date(o.deliveryDate + "T00:00:00"toLocaleDateString("en-ZA") : "no delivery date"}
+                  {o.deliveryDate ? new Date(o.deliveryDate + "T00:00:00").toLocaleDateString("en-ZA") : "no delivery date"}
                   {!isSample && ` · R ${Number(o.total || 0).toLocaleString("en-ZA", { minimumFractionDigits: 2 })}`}
                   {o.paymentTerms === "cod" && !isSample ? " · COD" : ""}
                 </div>

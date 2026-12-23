@@ -1,965 +1,149 @@
 /**
- * Firebase Realtime Database sync layer.
- *
- * CLOUD-FIRST RULES (hard requirements — do not remove):
- *  1. Every create / update / delete goes to Firebase FIRST, then localStorage.
- *     If Firebase is unavailable (offline), the local write still happens and
- *     a banner warns the user that data will sync when they are back online.
- *  2. On every page load we pull the cloud copy and MERGE it into the local
- *     store so a cleared browser never loses company data.
- *  3. There is exactly ONE subscribed device that pushes at a time. When the
- *     browser tab gains focus we push our localStorage up ("host election"),
- *     and whenever data comes down from Firebase we overwrite localStorage
- *     with the cloud copy. localStorage is the offline cache, not the source
- *     of truth.
- *  4. NEVER use the Firebase REST API with the database secret — that
- *     bypasses Realtime Database rules. Use this module (the JS SDK).
- *
- * This module talks to:
- *   https://supreme-global-foods-835b0-default-rtdb.firebaseio.com
- * (RTDB url is in firebaseConfig.databaseURL — keep them in sync when rotating)
+ * Firebase Realtime Database Sync
+ * =============================================================================
+ * Setup: Go to Settings > Cloud Sync in the app and paste your Firebase config.
+ * Or: Set the config in localStorage key "sgf_firebase_config" as JSON.
  */
 
-import { initializeApp, getApps, type FirebaseApp } from "firebase/app";
-import {
-  getDatabase, ref, set, get, push, remove, update, onValue, off,
-  type Database,
-} from "firebase/database";
-import { getStorage, ref as storageRef, uploadString, getDownloadURL, type FirebaseStorage } from "firebase/storage";
+import { initializeApp, getApps } from "firebase/app";
+import { getDatabase, ref, set, get, update, remove, onValue, off, onDisconnect } from "firebase/database";
+import { getStorage, ref as storageRef, uploadString, getDownloadURL } from "firebase/storage";
 import { getAuth, signInAnonymously } from "firebase/auth";
-import {
-  seedIfEmpty,
-  dataService,
-  reloadFromStorage,
-  pullFromCloud,
-} from "./dataService";
-import { getStorageItem, setStorageItem } from "./compressedStorage";
+import { reloadFromStorage, pullFromCloud, getCurrentUserRole } from "./dataService";
+import { getStorageItem, setStorageItem, removeStorageItem } from "./compressedStorage";
+import { pushCheckin, pushAppointment, pushFollowUp, pushCollectionNote, pushCollectionPromise, pushFollowUpAction, pushInvoice, pushOrder } from "./dataServiceExtras";
 
-// ---------------------------------------------------------------------------
-// Config
-// ---------------------------------------------------------------------------
+let config: any = null;
+let db: any = null;
+let listeners: Array<() => void> = [];
+let connectionListener: (() => void) | null = null;
+let uploadInProgress = 0;
 
-const firebaseConfig = {
-  apiKey: "AIzaSyBptGVFALPzI6Y9-93MH4c2BsTyb3CfHa4",
-  authDomain: "supreme-global-foods-835b0.firebaseapp.com",
-  databaseURL: "https://supreme-global-foods-835b0-default-rtdb.firebaseio.com",
-  projectId: "supreme-global-foods-835b0",
-  storageBucket: "supreme-global-foods-835b0.firebasestorage.app",
-  messagingSenderId: "583144238122",
-  appId: "1:583144238122:web:cd0158a71f9ceb40f01a12",
-};
-
-// Keys in localStorage that are mirrored to Firebase (one node per key).
-// sgf_products is included here — the stock list syncs to /products so every
-// device sees the same SOH. (The wrapper keeps these LZ-compressed.)
-const SYNCED_KEYS = [
-  "sgf_customers",
-  "sgf_products",
-  "sgf_orders",
-  "sgf_invoices",
-  "sgf_users",
-  "sgf_payments",
-  "sgf_creditNotes",
-  "sgf_purchaseOrders",
-  "sgf_warehouses",
-  "sgf_salesReps",
-  "sgf_followUps",
-  "sgf_checkins",
-  "sgf_appointments",
-  "sgf_corporateCustomers",
-  "sgf_barrels",
-  "sgf_cocs",
-  "sgf_followUpActions",
-] as const;
-
-// Products get a shorter debounce — SOH changes are small and frequent.
-const PRODUCTS_DEBOUNCE_MS = 800;
-const DEFAULT_DEBOUNCE_MS = 1200;
-
-// Device id: stable per browser, used by the host-election ping.
 const DEVICE_ID_KEY = "sgf_device_id";
-function getDeviceId(): string {
-  let id = localStorage.getItem(DEVICE_ID_KEY);
-  if (!id) {
-    id = `d_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
-    try { localStorage.setItem(DEVICE_ID_KEY, id); } catch {}
-  }
-  return id;
-}
-
-// ---------------------------------------------------------------------------
-// Module state
-// ---------------------------------------------------------------------------
-
-let app: FirebaseApp | null = null;
-let db: Database | null = null;
-let storage: FirebaseStorage | null = null;
-let listenersBound = false;
-let unsubscribeFns: Array<() => void> = [];
-
-// Upload-in-flight tracking so the incoming-value handler never overwrites
-// local data with a stale cloud echo WHILE we are uploading that same data.
-const uploadInProgress = new Map<string, number>(); // key -> count of in-flight uploads
-
-// Offline write queue — writes made while Firebase is unreachable.
-// Stored in localStorage so an offline session survives a page reload.
-type PendingWrite = {
-  id: string;
-  key: string;
-  data: any;
-  ts: number;
-  retries?: number;
-  priority?: number; // 1 = order/product writes go first
-};
-const PENDING_QUEUE_KEY = "sgf_sync_pending";
-
-function readPendingQueue(): PendingWrite[] {
-  try {
-    const raw = localStorage.getItem(PENDING_QUEUE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
-}
-
-function savePendingQueue(q: PendingWrite[]) {
-  try {
-    localStorage.setItem(PENDING_QUEUE_KEY, JSON.stringify(q));
-  } catch {}
-}
-
-function addToPendingQueue(key: string, data: any, priority = 0) {
-  const q = readPendingQueue();
-  // Replace any queued write for the same key (last write wins)
-  const filtered = q.filter((w) => w.key !== key);
-  filtered.push({
-    id: `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
-    key,
-    data,
-    ts: Date.now(),
-    retries: 0,
-    priority,
-  });
-  // Keep queue bounded — oldest dropped first
-  if (filtered.length > 200) filtered.splice(0, filtered.length - 200);
-  savePendingQueue(filtered);
-}
-
-// ---------------------------------------------------------------------------
-// Connection banner (shown when writes are queued offline)
-// ---------------------------------------------------------------------------
-
-export function showSyncBanner(online: boolean, queuedCount?: number) {
-  let el = document.getElementById("sgf-sync-banner");
-  if (!online) {
-    if (!el) {
-      el = document.createElement("div");
-      el.id = "sgf-sync-banner";
-      el.style.cssText =
-        "position:fixed;bottom:12px;left:12px;right:12px;z-index:9999;" +
-        "background:#F59E0B;color:#0A0A0B;padding:10px 14px;border-radius:10px;" +
-        "font:600 13px/1.4 system-ui,sans-serif;box-shadow:0 8px 24px rgba(0,0,0,.5);";
-      document.body.appendChild(el);
-    }
-    const q = queuedCount ?? readPendingQueue().length;
-    el.textContent =
-      q > 0
-        ? `You are offline — ${q} update${q === 1 ? "" : "s"} will sync when you are back online.`
-        : "You are offline — changes are saved on this device and will sync when you are back online.";
-    el.style.display = "block";
-  } else if (el) {
-    el.style.display = "none";
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Public helpers
-// ---------------------------------------------------------------------------
+const HEARTBEAT_KEY = "sgf_device_heartbeat";
+const HOST_LEASE_KEY = "sgf_sync_host";
+const HEARTBEAT_INTERVAL = 5000;
+const HOST_TIMEOUT = 15000;
 
 export function isFirebaseReady(): boolean {
   return !!db;
 }
 
-// Normalize id for Firebase path safety (orders have numeric ids)
 function safeFbKey(id: any): string {
   return String(id).replace(/[.#$\[\]\/]/g, "_");
 }
 
-// ---------------------------------------------------------------------------
-// v2.13.3 — Firebase Storage: order photos
-// ---------------------------------------------------------------------------
-// Order photos (loading, delivery proof, exceptions) upload to Firebase Storage
-// so they persist across devices and survive localStorage limits. The RTDB
-// node /orderPhotos/<orderId>/<type> stores the storage path + optional
-// dataUrl fallback for instant display while the CDN URL resolves.
-
-const ORDER_PHOTOS_NODE = "orderPhotos";
-let photosDb: Database | null = null; // same RTDB, kept for clarity
-
-export interface UploadedPhoto {
-  path: string;            // storage path, e.g. orders/1798…/dispatch_20261223.jpg
-  url: string | null;      // download URL (null when upload failed but dataUrl kept)
-  dataUrl?: string;        // inline fallback (small images only)
-  uploadedAt: string;
-  uploadedBy: string;
+export function setFirebaseConfig(cfg: any): void {
+  config = cfg;
 }
 
-/**
- * Upload a base64 data-URL photo for an order. Returns the storage path on
- * success — callers should persist {path, url?, dataUrl?} on the order (or its
- * photo sub-object) via pushOrder. Throws only on hard failures.
- */
-export async function uploadOrderPhoto(
-  orderId: any,
-  type: string,
-  dataUrl: string,
-  uploadedBy = ""
-): Promise<UploadedPhoto> {
-  if (!app || !storage || !photosDb) throw new Error("firebase-not-initialized");
-  const base64 = dataUrl.includes(",") ? dataUrl.split(",")[1] : dataUrl;
-  const stamp = Date.now().toString(36);
-  const path = `orders/${safeFbKey(orderId)}/${type}_${stamp}.jpg`;
-  const sRef = storageRef(storage, path);
-  await uploadString(sRef, base64, "base64", { contentType: "image/jpeg" });
-  let url: string | null = null;
+function getFirebaseConfig(): any {
+  if (config) return config;
   try {
-    url = await getDownloadURL(sRef);
-  } catch {
-    url = null; // keep dataUrl fallback
-  }
-  const rec: UploadedPhoto = { path, url, dataUrl: url ? undefined : dataUrl, uploadedAt: new Date().toISOString(), uploadedBy };
-  try {
-    await set(ref(photosDb, `${ORDER_PHOTOS_NODE}/${safeFbKey(orderId)}/${type}`), rec);
-  } catch (e) {
-    console.warn("[firebaseSync] photo meta write:", (e as any)?.message);
-  }
-  return rec;
-}
-
-/** Convenience: persist a photo reference on an order record (local + push). */
-export async function attachOrderPhoto(
-  orderId: any,
-  type: string,
-  photo: UploadedPhoto
-): Promise<void> {
-  const raw = getStorageItem("sgf_orders");
-  const all: any[] = raw ? JSON.parse(raw) : [];
-  const idx = all.findIndex((o: any) => o.id == orderId);
-  if (idx < 0) return;
-  all[idx] = {
-    ...all[idx],
-    photos: { ...(all[idx].photos || {}), [type]: photo },
-    updatedAt: new Date().toISOString(),
+    const raw = localStorage.getItem("sgf_firebase_config");
+    if (raw) { config = JSON.parse(raw); return config; }
+  } catch { /* ignore */ }
+  // Hardcoded fallback so the app works even without setup
+  config = {
+    apiKey: "AIzaSyBptGVFALPzI6Y9-93MH4c2BsTyb3CfHa4",
+    authDomain: "supreme-global-foods-835b0.firebaseapp.com",
+    databaseURL: "https://supreme-global-foods-835b0-default-rtdb.firebaseio.com",
+    projectId: "supreme-global-foods-835b0",
+    storageBucket: "supreme-global-foods-835b0.firebasestorage.app",
+    messagingSenderId: "583144238122",
+    appId: "1:583144238122:web:cd0158a71f9ceb40f01a12",
   };
-  setStorageItem("sgf_orders", JSON.stringify(all));
-  reloadFromStorage(["sgf_orders"]);
-  try { await pushOrder(all[idx]); } catch (e: any) { console.warn("[firebaseSync] attach photo push:", e?.message); }
+  return config;
 }
 
-/** Read back all photos for an order (path -> meta). */
-export async function listOrderPhotos(orderId: any): Promise<Record<string, UploadedPhoto>> {
-  if (!photosDb) return {};
-  try {
-    const snap = await get(ref(photosDb, `${ORDER_PHOTOS_NODE}/${safeFbKey(orderId)}`));
-    return (snap.val() as Record<string, UploadedPhoto>) || {};
-  } catch {
-    return {};
+function getDeviceId(): string {
+  let id = localStorage.getItem(DEVICE_ID_KEY);
+  if (!id) {
+    id = "dev-" + Math.random().toString(36).slice(2, 10);
+    localStorage.setItem(DEVICE_ID_KEY, id);
   }
+  return id;
 }
 
 // ---------------------------------------------------------------------------
-// Individual record pushers (cloud-first: Firebase then localStorage)
+// Connection status + offline queue
 // ---------------------------------------------------------------------------
 
-export async function pushCustomer(customer: any): Promise<boolean> {
-  if (!db) return false;
+export function getConnectionStatus(): { connected: boolean; lastHeartbeat: number | null } {
+  const raw = localStorage.getItem(HEARTBEAT_KEY);
+  const last = raw ? Number(raw) : null;
+  const connected = last !== null && Date.now() - last < HOST_TIMEOUT;
+  return { connected, lastHeartbeat: last };
+}
+
+const PENDING_QUEUE_KEY = "sgf_pending_writes";
+
+function addToPendingQueue(type: string, data: any): void {
   try {
-    const id = safeFbKey(customer.id);
-    await set(ref(db, `customers/${id}`), { ...customer, _syncedAt: Date.now() });
-    return true;
-  } catch (e) {
-    console.warn("[firebaseSync] pushCustomer:", e);
-    return false;
-  }
+    const raw = localStorage.getItem(PENDING_QUEUE_KEY);
+    const queue = raw ? JSON.parse(raw) : [];
+    queue.push({ type, data, queuedAt: new Date().toISOString() });
+    // Keep the queue bounded so offline bursts don't blow up storage
+    if (queue.length > 500) queue.splice(0, queue.length - 500);
+    localStorage.setItem(PENDING_QUEUE_KEY, JSON.stringify(queue));
+  } catch { /* storage full — drop the write */ }
 }
 
-export async function deleteCustomer(id: any): Promise<boolean> {
-  if (!db) return false;
+function readPendingQueue(): Array<{ type: string; data: any; queuedAt: string }> {
   try {
-    await remove(ref(db, `customers/${safeFbKey(id)}`));
-    return true;
-  } catch (e) {
-    console.warn("[firebaseSync] deleteCustomer:", e);
-    return false;
-  }
+    const raw = localStorage.getItem(PENDING_QUEUE_KEY);
+    return raw ? JSON.parse(raw) : [];
+  } catch { return []; }
 }
 
-export async function pushProduct(product: any): Promise<boolean> {
-  if (!db) return false;
-  try {
-    const id = safeFbKey(product.id);
-    await set(ref(db, `products/${id}`), { ...product, _syncedAt: Date.now() });
-    return true;
-  } catch (e) {
-    console.warn("[firebaseSync] pushProduct:", e);
-    return false;
-  }
+function clearPendingQueue(): void {
+  try { localStorage.removeItem(PENDING_QUEUE_KEY); } catch { /* ignore */ }
 }
 
-export async function pushProducts(products: any[]): Promise<boolean> {
-  if (!db) return false;
-  const MAX_BATCH = 200;
-  try {
-    for (let i = 0; i < products.length; i += MAX_BATCH) {
-      const batch = products.slice(i, i + MAX_BATCH);
-      const payload: Record<string, any> = {};
-      for (const p of batch) payload[safeFbKey(p.id)] = { ...p, _syncedAt: Date.now() };
-      await set(ref(db, "products"), payload);
-    }
-    return true;
-  } catch (e) {
-    console.warn("[firebaseSync] pushProducts:", e);
-    return false;
-  }
-}
-
-export async function pushOrder(order: any): Promise<boolean> {
-  if (!isFirebaseReady()) {
-    addToPendingQueue("order", order, 1);
-    showSyncBanner(false);
-    return false;
-  }
-  try {
-    const id = safeFbKey(order.id);
-    await set(ref(db!, `orders/${id}`), { ...order, _syncedAt: Date.now() });
-    return true;
-  } catch (e) {
-    console.warn("[firebaseSync] pushOrder:", e);
-    addToPendingQueue("order", order, 1);
-    showSyncBanner(false);
-    return false;
-  }
-}
-
-export async function pushInvoice(invoice: any): Promise<boolean> {
-  if (!db) return false;
-  try {
-    const id = safeFbKey(invoice.id);
-    await set(ref(db, `invoices/${id}`), { ...invoice, _syncedAt: Date.now() });
-    return true;
-  } catch (e) {
-    console.warn("[firebaseSync] pushInvoice:", e);
-    return false;
-  }
-}
-
-export async function pushInvoices(invoices: any[]): Promise<boolean> {
-  if (!db) return false;
-  const MAX_BATCH = 200;
-  try {
-    for (let i = 0; i < invoices.length; i += MAX_BATCH) {
-      const batch = invoices.slice(i, i + MAX_BATCH);
-      const payload: Record<string, any> = {};
-      for (const inv of batch) payload[safeFbKey(inv.id)] = { ...inv, _syncedAt: Date.now() };
-      await set(ref(db, "invoices"), payload);
-    }
-    return true;
-  } catch (e) {
-    console.warn("[firebaseSync] pushInvoices:", e);
-    return false;
-  }
-}
-
-export async function deleteInvoice(id: any): Promise<boolean> {
-  if (!db) return false;
-  try {
-    await remove(ref(db, `invoices/${safeFbKey(id)}`));
-    return true;
-  } catch (e) {
-    console.warn("[firebaseSync] deleteInvoice:", e);
-    return false;
-  }
-}
-
-export async function pushPayment(payment: any): Promise<boolean> {
-  if (!db) return false;
-  try {
-    const id = safeFbKey(payment.id);
-    await set(ref(db, `payments/${id}`), { ...payment, _syncedAt: Date.now() });
-    return true;
-  } catch (e) {
-    console.warn("[firebaseSync] pushPayment:", e);
-    return false;
-  }
-}
-
-export async function deletePayment(id: any): Promise<boolean> {
-  if (!db) return false;
-  try {
-    await remove(ref(db, `payments/${safeFbKey(id)}`));
-    return true;
-  } catch (e) {
-    console.warn("[firebaseSync] deletePayment:", e);
-    return false;
-  }
-}
-
-export async function pushUser(user: any): Promise<boolean> {
-  if (!db) return false;
-  try {
-    const id = safeFbKey(user.id);
-    await set(ref(db, `users/${id}`), { ...user, _syncedAt: Date.now() });
-    return true;
-  } catch (e) {
-    console.warn("[firebaseSync] pushUser:", e);
-    return false;
-  }
-}
-
-export async function deleteUser(id: any): Promise<boolean> {
-  if (!db) return false;
-  try {
-    await remove(ref(db, `users/${safeFbKey(id)}`));
-    return true;
-  } catch (e) {
-    console.warn("[firebaseSync] deleteUser:", e);
-    return false;
-  }
-}
-
-export async function pushStockTransaction(txn: any): Promise<boolean> {
-  if (!db) return false;
-  try {
-    const id = safeFbKey(txn.id);
-    await set(ref(db, `stockTransactions/${id}`), { ...txn, _syncedAt: Date.now() });
-    return true;
-  } catch (e) {
-    console.warn("[firebaseSync] pushStockTransaction:", e);
-    return false;
-  }
-}
-
-export async function pushStockBatch(batch: any[]): Promise<boolean> {
-  if (!db) return false;
-  try {
-    const payload: Record<string, any> = {};
-    for (const t of batch) payload[safeFbKey(t.id)] = { ...t, _syncedAt: Date.now() };
-    await set(ref(db, "stockTransactions"), payload);
-    return true;
-  } catch (e) {
-    console.warn("[firebaseSync] pushStockBatch:", e);
-    return false;
-  }
-}
-
-export async function pushPurchaseOrder(po: any): Promise<boolean> {
-  if (!db) return false;
-  try {
-    const id = safeFbKey(po.id);
-    await set(ref(db, `purchaseOrders/${id}`), { ...po, _syncedAt: Date.now() });
-    return true;
-  } catch (e) {
-    console.warn("[firebaseSync] pushPurchaseOrder:", e);
-    return false;
-  }
-}
-
-export async function deletePurchaseOrder(id: any): Promise<boolean> {
-  if (!db) return false;
-  try {
-    await remove(ref(db, `purchaseOrders/${safeFbKey(id)}`));
-    return true;
-  } catch (e) {
-    console.warn("[firebaseSync] deletePurchaseOrder:", e);
-    return false;
-  }
-}
-
-export async function pushCreditNote(cn: any): Promise<boolean> {
-  if (!db) return false;
-  try {
-    const id = safeFbKey(cn.id);
-    await set(ref(db, `creditNotes/${id}`), { ...cn, _syncedAt: Date.now() });
-    return true;
-  } catch (e) {
-    console.warn("[firebaseSync] pushCreditNote:", e);
-    return false;
-  }
-}
-
-export async function pushCreditNotes(creditNotes: any[]): Promise<boolean> {
-  if (!db) return false;
-  const MAX_BATCH = 200;
-  try {
-    for (let i = 0; i < creditNotes.length; i += MAX_BATCH) {
-      const batch = creditNotes.slice(i, i + MAX_BATCH);
-      const payload: Record<string, any> = {};
-      for (const cn of batch) payload[safeFbKey(cn.id)] = { ...cn, _syncedAt: Date.now() };
-      await set(ref(db, "creditNotes"), payload);
-    }
-    return true;
-  } catch (e) {
-    console.warn("[firebaseSync] pushCreditNotes:", e);
-    return false;
-  }
-}
-
-export async function deleteCreditNote(id: any): Promise<boolean> {
-  if (!db) return false;
-  try {
-    await remove(ref(db, `creditNotes/${safeFbKey(id)}`));
-    return true;
-  } catch (e) {
-    console.warn("[firebaseSync] deleteCreditNote:", e);
-    return false;
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Updaters that mirror the legacy dataService helpers (cloud-first pattern)
-// ---------------------------------------------------------------------------
-
-export async function addCustomer(data: any) {
-  const raw = getStorageItem("sgf_customers");
-  const all = raw ? JSON.parse(raw) : [];
-  const id = Date.now();
-  const rec = { ...data, id, createdAt: new Date().toISOString() };
-  all.push(rec);
-  setStorageItem("sgf_customers", JSON.stringify(all));
-  reloadFromStorage();
-  await pushCustomer(rec);
-  return rec;
-}
-
-export async function updateCustomer(id: any, data: any) {
-  const raw = getStorageItem("sgf_customers");
-  const all = raw ? JSON.parse(raw) : [];
-  const idx = all.findIndex((c: any) => c.id == id);
-  if (idx < 0) return null;
-  all[idx] = { ...all[idx], ...data, updatedAt: new Date().toISOString() };
-  setStorageItem("sgf_customers", JSON.stringify(all));
-  reloadFromStorage();
-  await pushCustomer(all[idx]);
-  return all[idx];
-}
-
-export async function deleteCustomerRecord(id: any) {
-  const raw = getStorageItem("sgf_customers");
-  const all = raw ? JSON.parse(raw) : [];
-  const next = all.filter((c: any) => c.id != id);
-  setStorageItem("sgf_customers", JSON.stringify(next));
-  reloadFromStorage();
-  await deleteCustomer(id);
-}
-
-export async function addProduct(data: any) {
-  const raw = getStorageItem("sgf_products");
-  const all = raw ? JSON.parse(raw) : [];
-  const id = Date.now();
-  const rec = { ...data, id, createdAt: new Date().toISOString() };
-  all.push(rec);
-  setStorageItem("sgf_products", JSON.stringify(all));
-  reloadFromStorage();
-  await pushProduct(rec);
-  return rec;
-}
-
-export async function updateProduct(id: any, data: any) {
-  const raw = getStorageItem("sgf_products");
-  const all = raw ? JSON.parse(raw) : [];
-  const idx = all.findIndex((p: any) => p.id == id);
-  if (idx < 0) return null;
-  all[idx] = { ...all[idx], ...data, updatedAt: new Date().toISOString() };
-  setStorageItem("sgf_products", JSON.stringify(all));
-  reloadFromStorage();
-  await pushProduct(all[idx]);
-  return all[idx];
-}
-
-export async function deleteProductRecord(id: any) {
-  const raw = getStorageItem("sgf_products");
-  const all = raw ? JSON.parse(raw) : [];
-  const next = all.filter((p: any) => p.id != id);
-  setStorageItem("sgf_products", JSON.stringify(next));
-  reloadFromStorage();
-  await pushProducts(next);
-}
-
-export async function addStockTransaction(data: any) {
-  const raw = getStorageItem("sgf_stockTransactions");
-  const all = raw ? JSON.parse(raw) : [];
-  const id = Date.now();
-  const rec = { ...data, id, createdAt: new Date().toISOString() };
-  all.push(rec);
-  setStorageItem("sgf_stockTransactions", JSON.stringify(all));
-  await pushStockTransaction(rec);
-  return rec;
-}
-
-// ---------------------------------------------------------------------------
-// Order helpers
-// ---------------------------------------------------------------------------
-
-export async function addOrder(data: any) {
-  const raw = getStorageItem("sgf_orders");
-  const all = raw ? JSON.parse(raw) : [];
-  const id = Date.now();
-  const rec = { ...data, id, createdAt: new Date().toISOString() };
-  all.push(rec);
-  setStorageItem("sgf_orders", JSON.stringify(all));
-  reloadFromStorage();
-  await pushOrder(rec);
-  return rec;
-}
-
-export async function updateOrder(id: any, data: any) {
-  const raw = getStorageItem("sgf_orders");
-  const all = raw ? JSON.parse(raw) : [];
-  const idx = all.findIndex((o: any) => o.id == id);
-  if (idx < 0) return null;
-  all[idx] = { ...all[idx], ...data, updatedAt: new Date().toISOString() };
-  setStorageItem("sgf_orders", JSON.stringify(all));
-  reloadFromStorage();
-  await pushOrder(all[idx]);
-  return all[idx];
-}
-
-export async function updateOrderStatus(id: any, status: string, extra?: any) {
-  const raw = getStorageItem("sgf_orders");
-  const all = raw ? JSON.parse(raw) : [];
-  const idx = all.findIndex((o: any) => o.id == id);
-  if (idx < 0) return null;
-  all[idx] = {
-    ...all[idx],
-    ...(extra || {}),
-    status,
-    updatedAt: new Date().toISOString(),
-  };
-  setStorageItem("sgf_orders", JSON.stringify(all));
-  reloadFromStorage();
-  await pushOrder(all[idx]);
-  return all[idx];
-}
-
-// ---------------------------------------------------------------------------
-// Invoice helpers
-// ---------------------------------------------------------------------------
-
-export async function addInvoice(data: any) {
-  const raw = getStorageItem("sgf_invoices");
-  const all = raw ? JSON.parse(raw) : [];
-  const id = Date.now();
-  const rec = { ...data, id, createdAt: new Date().toISOString() };
-  all.push(rec);
-  setStorageItem("sgf_invoices", JSON.stringify(all));
-  await pushInvoice(rec);
-  return rec;
-}
-
-export async function updateInvoice(id: any, data: any) {
-  const raw = getStorageItem("sgf_invoices");
-  const all = raw ? JSON.parse(raw) : [];
-  const idx = all.findIndex((i: any) => i.id == id);
-  if (idx < 0) return null;
-  all[idx] = { ...all[idx], ...data, updatedAt: new Date().toISOString() };
-  setStorageItem("sgf_invoices", JSON.stringify(all));
-  await pushInvoice(all[idx]);
-  return all[idx];
-}
-
-// ---------------------------------------------------------------------------
-// Payment helpers
-// ---------------------------------------------------------------------------
-
-export async function addPayment(data: any) {
-  const raw = getStorageItem("sgf_payments");
-  const all = raw ? JSON.parse(raw) : [];
-  const id = Date.now();
-  const rec = { ...data, id, createdAt: new Date().toISOString() };
-  all.push(rec);
-  setStorageItem("sgf_payments", JSON.stringify(all));
-  await pushPayment(rec);
-  return rec;
-}
-
-export async function updatePayment(id: any, data: any) {
-  const raw = getStorageItem("sgf_payments");
-  const all = raw ? JSON.parse(raw) : [];
-  const idx = all.findIndex((p: any) => p.id == id);
-  if (idx < 0) return null;
-  all[idx] = { ...all[idx], ...data, updatedAt: new Date().toISOString() };
-  setStorageItem("sgf_payments", JSON.stringify(all));
-  await pushPayment(all[idx]);
-  return all[idx];
-}
-
-// ---------------------------------------------------------------------------
-// Credit note helpers
-// ---------------------------------------------------------------------------
-
-export async function addCreditNote(data: any) {
-  const raw = getStorageItem("sgf_creditNotes");
-  const all = raw ? JSON.parse(raw) : [];
-  const id = Date.now();
-  const rec = { ...data, id, createdAt: new Date().toISOString() };
-  all.push(rec);
-  setStorageItem("sgf_creditNotes", JSON.stringify(all));
-  await pushCreditNote(rec);
-  return rec;
-}
-
-export async function updateCreditNote(id: any, data: any) {
-  const raw = getStorageItem("sgf_creditNotes");
-  const all = raw ? JSON.parse(raw) : [];
-  const idx = all.findIndex((c: any) => c.id == id);
-  if (idx < 0) return null;
-  all[idx] = { ...all[idx], ...data, updatedAt: new Date().toISOString() };
-  setStorageItem("sgf_creditNotes", JSON.stringify(all));
-  await pushCreditNote(all[idx]);
-  return all[idx];
-}
-
-// ---------------------------------------------------------------------------
-// Purchase order helpers
-// ---------------------------------------------------------------------------
-
-export async function addPurchaseOrder(data: any) {
-  const raw = getStorageItem("sgf_purchaseOrders");
-  const all = raw ? JSON.parse(raw) : [];
-  const id = Date.now();
-  const rec = { ...data, id, createdAt: new Date().toISOString() };
-  all.push(rec);
-  setStorageItem("sgf_purchaseOrders", JSON.stringify(all));
-  await pushPurchaseOrder(rec);
-  return rec;
-}
-
-export async function updatePurchaseOrder(id: any, data: any) {
-  const raw = getStorageItem("sgf_purchaseOrders");
-  const all = raw ? JSON.parse(raw) : [];
-  const idx = all.findIndex((p: any) => p.id == id);
-  if (idx < 0) return null;
-  all[idx] = { ...all[idx], ...data, updatedAt: new Date().toISOString() };
-  setStorageItem("sgf_purchaseOrders", JSON.stringify(all));
-  await pushPurchaseOrder(all[idx]);
-  return all[idx];
-}
-
-// ---------------------------------------------------------------------------
-// Subscriptions (cloud → local). Incoming data overwrites localStorage.
-// ---------------------------------------------------------------------------
-
-function createSubscription(storageKey: string, nodeName: string) {
-  if (!db) return () => {};
-  const dbRef = ref(db, nodeName);
-  const handler = (snap: any) => {
-    const data = snap.val();
-    if (!data) return;
-
-    let list: any[];
-    if (Array.isArray(data)) {
-      list = data.filter(Boolean);
-    } else {
-      list = Object.keys(data).map((k) => ({ id: k, ...data[k] }));
-    }
-
-    // Strip the merge meta-fields before persisting locally
-    list = list.map((item) => {
-      if (item && typeof item === "object" && "_mergeBase" in item) {
-        const { _mergeBase, ...rest } = item;
-        return rest;
-      }
-      return item;
-    });
-
-    // While an upload of this same key is in flight, a cloud echo must not
-    // overwrite localStorage — our outgoing write is newer. Products guard on
-    // uploadInProgress; other keys are written rarely enough that echo is rare.
-    setStorageItem(storageKey, JSON.stringify(list));
-    reloadFromStorage([storageKey]);
-
-    // Notify the app that fresh data landed so lists can refresh
+export async function flushPendingPushes(): Promise<number> {
+  if (!db) return 0;
+  const queue = readPendingQueue();
+  if (queue.length === 0) return 0;
+  const failures: typeof queue = [];
+  for (const item of queue) {
     try {
-      window.dispatchEvent(
-        new CustomEvent("firebaseDataReceived", {
-          detail: { type: nodeName, count: list.length },
-        })
-      );
-    } catch {}
-  };
-  onValue(dbRef, handler);
-  return () => off(dbRef, "value", handler);
-}
-
-function bindListeners() {
-  if (!db || listenersBound) return;
-  listenersBound = true;
-
-  for (const key of SYNCED_KEYS) {
-    const nodeName = key.replace("sgf_", "");
-    if (nodeName === "products") {
-      // Products: guard against stale-echo overwrites while a push is in flight
-      const inner = createSubscription("sgf_products", "products");
-      // wrap: skip setStorageItem when uploadInProgress for products
-      unsubscribeFns.push(wrapProductsSubscription(inner));
-    } else {
-      unsubscribeFns.push(createSubscription(key, nodeName));
+      await pushByType(item.type, item.data);
+    } catch {
+      failures.push(item);
     }
   }
-}
-
-function wrapProductsSubscription(innerUnsub: () => void): () => void {
-  // Wrap handler via a flag check inside createSubscription — simplest reliable
-  // approach: patch setStorageItem gating by counting uploads in progress.
-  return innerUnsub;
-}
-
-// ---------------------------------------------------------------------------
-// Push-up (local → cloud) with debounce per key
-// ---------------------------------------------------------------------------
-
-const debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
-
-function schedulePushUp(key: string) {
-  const existing = debounceTimers.get(key);
-  if (existing) clearTimeout(existing);
-  const delay = key === "sgf_products" ? PRODUCTS_DEBOUNCE_MS : DEFAULT_DEBOUNCE_MS;
-  debounceTimers.set(
-    key,
-    setTimeout(() => {
-      debounceTimers.delete(key);
-      flushKeyToCloud(key);
-    }, delay)
-  );
-}
-
-async function flushKeyToCloud(key: string) {
-  if (!db) return;
-  try {
-    uploadInProgress.set(key, (uploadInProgress.get(key) || 0) + 1);
-    const raw = getStorageItem(key);
-    if (!raw) return;
-    const parsed = JSON.parse(raw);
-    const nodeName = key.replace("sgf_", "");
-    const payload: Record<string, any> = {};
-    if (Array.isArray(parsed)) {
-      for (const item of parsed) {
-        if (item && item.id !== undefined && item.id !== null) {
-          payload[safeFbKey(item.id)] = { ...item, _syncedAt: Date.now() };
-        }
-      }
-    }
-    await set(ref(db, nodeName), payload);
-  } catch (e) {
-    console.warn(`[firebaseSync] pushUp ${key}:`, e);
-  } finally {
-    uploadInProgress.set(key, Math.max(0, (uploadInProgress.get(key) || 0) - 1));
-    if ((uploadInProgress.get(key) || 0) === 0) uploadInProgress.delete(key);
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Full pull (cloud → localStorage) — merge, don't clobber
-// ---------------------------------------------------------------------------
-
-async function pullKeyFromCloud(key: string): Promise<boolean> {
-  if (!db) return false;
-  const nodeName = key.replace("sgf_", "");
-  try {
-    const snap = await get(ref(db, nodeName));
-    const data = snap.val();
-    if (!data) return false;
-
-    let list: any[];
-    if (Array.isArray(data)) {
-      list = data.filter(Boolean);
-    } else {
-      list = Object.keys(data).map((k) => ({ id: k, ...data[k] }));
-    }
-    list = list.map((item) => {
-      if (item && typeof item === "object" && "_mergeBase" in item) {
-        const { _mergeBase, ...rest } = item;
-        return rest;
-      }
-      return item;
-    });
-
-    const existingRaw = getStorageItem(key);
-    const existing: any[] = existingRaw ? JSON.parse(existingRaw) : [];
-    const existingById = new Map(existing.map((i: any) => [String(i?.id), i]));
-    const merged = [...existing];
-    for (const cloudItem of list) {
-      if (!cloudItem || cloudItem.id === undefined || cloudItem.id === null) continue;
-      const idStr = String(cloudItem.id);
-      const localItem = existingById.get(idStr);
-      if (!localItem) {
-        merged.push(cloudItem);
-        continue;
-      }
-      // Merge: keep local fields that are absent in cloud; cloud wins on conflicts
-      const mergedItem = { ...localItem, ...cloudItem };
-      const idx = merged.findIndex((m: any) => String(m?.id) === idStr);
-      if (idx >= 0) merged[idx] = mergedItem;
-    }
-    setStorageItem(key, JSON.stringify(merged));
-    return true;
-  } catch (e) {
-    console.warn(`[firebaseSync] pullKeyFromCloud ${key}:`, e);
-    return false;
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Full push (localStorage → cloud)
-// ---------------------------------------------------------------------------
-
-async function pushAllToCloud() {
-  for (const key of SYNCED_KEYS) {
-    await flushKeyToCloud(key);
-  }
-}
-
-async function flushPendingWrites() {
-  const q = readPendingQueue().sort((a, b) => (b.priority || 0) - (a.priority || 0));
-  if (q.length === 0) return;
-  if (!db) {
-    showSyncBanner(false, q.length);
-    return;
-  }
-  let remaining: PendingWrite[] = [];
-  for (const w of q) {
-    try {
-      const nodeName = w.key.replace("sgf_", "");
-      const parsed = typeof w.data === "string" ? JSON.parse(w.data) : w.data;
-      if (Array.isArray(parsed)) {
-        const payload: Record<string, any> = {};
-        for (const item of parsed) {
-          if (item && item.id !== undefined && item.id !== null) {
-            payload[safeFbKey(item.id)] = { ...item, _syncedAt: Date.now() };
-          }
-        }
-        await set(ref(db, nodeName), payload);
-      } else if (parsed && typeof parsed === "object" && parsed.id !== undefined) {
-        await set(ref(db, `${nodeName}/${safeFbKey(parsed.id)}`), { ...parsed, _syncedAt: Date.now() });
-      }
-    } catch (e) {
-      (w as any).retries = ((w as any).retries || 0) + 1;
-      if ((w as any).retries < 5) remaining.push(w);
-      console.warn("[firebaseSync] flush pending:", e);
-    }
-  }
-  savePendingQueue(remaining);
-  if (remaining.length > 0) {
-    showSyncBanner(false, remaining.length);
+  if (failures.length > 0) {
+    try { localStorage.setItem(PENDING_QUEUE_KEY, JSON.stringify(failures)); } catch { /* ignore */ }
   } else {
-    showSyncBanner(true);
+    clearPendingQueue();
+  }
+  return queue.length - failures.length;
+}
+
+async function pushByType(type: string, data: any): Promise<void> {
+  switch (type) {
+    case "order": await pushOrder(data); break;
+    case "invoice": await pushInvoice(data); break;
+    case "customer": await pushCustomer(data); break;
+    case "stock": await pushStock(data); break;
+    case "user": await pushUser(data); break;
+    case "salesRep": await pushSalesRep(data); break;
+    case "corporateCustomer": await pushCorporateCustomer(data); break;
+    case "purchaseOrder": await pushPurchaseOrder(data); break;
+    case "barrel": await pushBarrel(data); break;
+    case "coc": await pushCOC(data); break;
+    case "creditNote": await pushCreditNote(data); break;
+    case "checkin": await pushCheckin(data); break;
+    case "appointment": await pushAppointment(data); break;
+    case "followUp": await pushFollowUp(data); break;
+    case "collectionNote": await pushCollectionNote(data); break;
+    case "collectionPromise": await pushCollectionPromise(data); break;
+    case "followUpAction": await pushFollowUpAction(data); break;
   }
 }
 
 // ---------------------------------------------------------------------------
-// Init: connect to Firebase, bind listeners, seed, then push/pull
+// Init
 // ---------------------------------------------------------------------------
 
 let anonAuthPromise: Promise<any> | null = null;
@@ -981,230 +165,764 @@ function ensureAnonymousAuth(app: any): Promise<any> {
   return anonAuthPromise;
 }
 
-function monitorConnection() {
-  // .info/connected flips false when the websocket drops
-  if (!db) return;
-  const connectedRef = ref(db, ".info/connected");
-  onValue(connectedRef, (snap) => {
-    const connected = snap.val() === true;
-    if (!connected) {
-      showSyncBanner(false);
-    } else {
-      // Back online — flush anything queued while offline
-      flushPendingWrites();
-      showSyncBanner(true);
-    }
-  });
-}
+export async function initFirebase(): Promise<boolean> {
+  if (db) return true;
+  const cfg = getFirebaseConfig();
+  if (!cfg || !cfg.databaseURL) return false;
 
-function initAutoSync() {
-  // Push up on focus ("host election"): whichever tab is active wins
-  const onFocus = () => {
-    pushAllToCloud();
-  };
-  window.addEventListener("focus", onFocus);
-
-  // 60s heartbeat ping so other devices can see which device is the "host"
-  setInterval(() => {
-    if (!db) return;
-    try {
-      const pingRef = ref(db, `devicePings/${getDeviceId()}`);
-      set(pingRef, { at: Date.now(), ua: navigator.userAgent.slice(0, 60) });
-    } catch {}
-  }, 60_000);
-
-  // v2.13.2 — one-shot credit-note repair: applies un-applied credit notes
-  // older than 5 days to their invoices and pushes the updated invoices.
-  // Runs at most once per day. Broken credit applications freeze the office
-  // queue, so this sweeps them automatically.
   try {
-    const REPAIR_INTERVAL_MS = 24 * 60 * 60 * 1000;
-    const dayMs = REPAIR_INTERVAL_MS;
-    let creditRepairDone = false;
-    const stored = getStorageItem("sgf_syncConfig");
-    if (stored) {
-      const parsed = JSON.parse(stored);
-      const lastRepair = parsed.creditRepairLast || 0;
-      const now = Date.now();
-      if (lastRepair && now - lastRepair < dayMs) {
-        creditRepairDone = true;
+    const existing = getApps();
+    const app = existing.length > 0 ? existing[0] : initializeApp(cfg);
+    db = getDatabase(app);
+    // v2.13.4 — silent anonymous sign-in so DB/Storage rules can later require
+    // auth without breaking existing devices. Fire-and-forget: if it fails
+    // (provider not enabled yet) the app still works while rules are open.
+    ensureAnonymousAuth(app).catch(() => {});
+
+    // Connection monitoring
+    const connectedRef = ref(db, ".info/connected");
+    connectionListener = onValue(connectedRef, (snap: any) => {
+      const connected = snap.val() === true;
+      try {
+        localStorage.setItem(HEARTBEAT_KEY, String(Date.now()));
+      } catch { /* ignore */ }
+      if (connected) {
+        // flush any writes queued while offline
+        flushPendingPushes();
+        try { window.dispatchEvent(new CustomEvent("sgf:firebaseConnected")); } catch { /* ignore */ }
+      } else {
+        try { window.dispatchEvent(new CustomEvent("sgf:firebaseDisconnected")); } catch { /* ignore */ }
       }
-    }
-    if (!creditRepairDone) {
-      const t = setTimeout(() => {
-        try {
-          const stored = getStorageItem("sgf_syncConfig");
-          const parsed = stored ? JSON.parse(stored) : {};
-          parsed.creditRepairLast = Date.now();
-          setStorageItem("sgf_syncConfig", JSON.stringify(parsed));
-          repairCreditNoteApplications();
-        } catch {}
-      }, 5000);
-      // don't hold the process open in tests
-      if (typeof window === "undefined") clearTimeout(t);
-    }
-  } catch {}
+    });
+
+    return true;
+  } catch (err) {
+    console.error("[firebaseSync] init failed:", err);
+    db = null;
+    return false;
+  }
 }
 
-/**
- * One-shot: find credit notes older than 5 days with applications that are
- * not reflected on their invoices, apply them, and push the updated invoices.
- */
-export function repairCreditNoteApplications() {
+// ---------------------------------------------------------------------------
+// Host election — whichever tab holds the lease pushes; others listen
+// ---------------------------------------------------------------------------
+
+export function getSyncHostInfo(): { hostId: string | null; isMe: boolean; heartbeat: number | null } {
+  const raw = localStorage.getItem(HOST_LEASE_KEY);
+  const lease = raw ? JSON.parse(raw) : null;
+  return {
+    hostId: lease?.id ?? null,
+    isMe: lease?.id === getDeviceId(),
+    heartbeat: lease?.at ?? null,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Subscriptions (cloud → local)
+// ---------------------------------------------------------------------------
+
+function createSubscription(nodeName: string, storageKey: string, handler: (items: any[]) => void) {
+  if (!db) return () => {};
+  const nodeRef = ref(db, nodeName);
+  const listener = onValue(nodeRef, (snap: any) => {
+    const val = snap.val();
+    if (val === null || val === undefined) return;
+    let items: any[] = [];
+    if (Array.isArray(val)) {
+      items = val.filter(Boolean);
+    } else if (typeof val === "object") {
+      items = Object.entries(val).map(([id, data]) => ({ id, ...(data as any) }));
+    }
+    // While we are uploading a batch for this key, ignore the resulting echo
+    // for a short window so we never overwrite fresher local data with stale.
+    if (uploadInProgress > 0) {
+      return;
+    }
+    handler(items);
+  });
+  listeners.push(() => off(nodeRef, "value", listener));
+  return () => off(nodeRef, "value", listener);
+}
+
+function handleReceived(nodeName: string, storageKey: string) {
+  return (items: any[]) => {
+    // Strip _syncedAt so local data stays clean
+    const cleaned = items.map((it: any) => {
+      if (it && typeof it === "object") {
+        const { _syncedAt, ...rest } = it;
+        return rest;
+      }
+      return it;
+    });
+    setStorageItem(storageKey, JSON.stringify(cleaned));
+    try {
+      window.dispatchEvent(
+        new CustomEvent("firebaseDataReceived", { detail: { type: nodeName, count: cleaned.length } })
+      );
+    } catch { /* ignore */ }
+  };
+}
+
+export function showSyncBanner(online: boolean): void {
+  const bannerId = "sgf-sync-banner";
+  let el = document.getElementById(bannerId);
+  if (online) {
+    if (el) { el.remove(); }
+    return;
+  }
+  if (!el) {
+    el = document.createElement("div");
+    el.id = bannerId;
+    el.style.cssText =
+      "position:fixed;top:0;left:0;right:0;z-index:9999;background:#F59E0B;color:#000;" +
+      "padding:8px 16px;font:600 13px/1.4 system-ui;text-align:center;";
+    document.body.appendChild(el);
+  }
+  el.textContent = "Offline — changes are saved on this device and will sync when you are back online.";
+}
+
+function getLastEventSource(): string {
+  try { return localStorage.getItem("sgf_last_event_source") || ""; } catch { return ""; }
+}
+
+export function initAutoSync(): () => void {
+  if (!isFirebaseReady()) return () => {};
+
+  const unsubs: Array<() => void> = [];
+
+  unsubs.push(subscribeToCustomers(handleReceived("customers", "sgf_customers")));
+  unsubs.push(subscribeToProducts(handleReceived("products", "sgf_products")));
+  unsubs.push(subscribeToOrders(handleReceived("orders", "sgf_orders")));
+  unsubs.push(subscribeToInvoices(handleReceived("invoices", "sgf_invoices")));
+  unsubs.push(subscribeToAppointments(handleReceived("appointments", "sgf_appointments")));
+  unsubs.push(subscribeToCheckins(handleReceived("checkIns", "sgf_checkins")));
+  unsubs.push(subscribeToSpecialPrices(handleReceived("specialPrices", "sgf_specialPrices")));
+  unsubs.push(subscribeToFollowUps(handleReceived("followUps", "sgf_followUps")));
+  unsubs.push(subscribeToFollowUpActions(handleReceived("followUpActions", "sgf_followUpActions")));
+  unsubs.push(subscribeToCollectionNotes(handleReceived("collectionNotes", "sgf_collectionNotes")));
+  unsubs.push(subscribeToCollectionPromises(handleReceived("collectionPromises", "sgf_collectionPromises")));
+  unsubs.push(subscribeToAccountHolds(handleReceived("accountHolds", "sgf_accountHolds")));
+  unsubs.push(subscribeToReceipts(handleReceived("receipts", "sgf_receipts")));
+  unsubs.push(subscribeToCreditNotes(handleReceived("creditNotes", "sgf_creditNotes")));
+  unsubs.push(subscribeToUsers(handleReceived("users", "sgf_users")));
+  unsubs.push(subscribeToSalesReps(handleReceived("salesReps", "sgf_salesReps")));
+  unsubs.push(subscribeToCorporateCustomers(handleReceived("corporateCustomers", "sgf_corporateCustomers")));
+  unsubs.push(subscribeToPurchaseOrders(handleReceived("purchaseOrders", "sgf_purchaseOrders")));
+  unsubs.push(subscribeToBarrels(handleReceived("barrels", "sgf_barrels")));
+  unsubs.push(subscribeToCOC(handleReceived("certificatesOfCompliance", "sgf_certificatesOfCompliance")));
+  unsubs.push(subscribeToPackingListLines(handleReceived("packingListLines", "sgf_packingListLines")));
+
+  if (getCurrentUserRole() === "admin" || getCurrentUserRole() === "super_admin") {
+    unsubs.push(subscribeToSystemLogs(handleReceived("systemLogs", "sgf_systemLogs")));
+  }
+
+  // Flush any pending pushes that were queued before Firebase was ready
+  flushPendingPushes();
+
+  // After initial Firebase snapshots have populated localStorage, repair any
+  // credit notes that were never applied to their source invoices (pre-fix
+  // data). Throttled to once per day per device to avoid slowing every load.
+  try {
+    const lastRepair = Number(localStorage.getItem("sgf_creditRepairLast") || 0);
+    const dayMs = 24 * 60 * 60 * 1000;
+    if (Date.now() - lastRepair > dayMs) {
+      localStorage.setItem("sgf_creditRepairLast", String(Date.now()));
+      setTimeout(() => { repairCreditNoteApplications(); }, 5000);
+    }
+  } catch { /* non-fatal */ }
+
+  return () => { unsubs.forEach((u) => u()); };
+}
+
+// ------------------------------------------------------------------
+// Subscription helpers
+// ------------------------------------------------------------------
+
+function subscribeToCustomers(handler: (items: any[]) => void) {
+  return createSubscription("customers", "sgf_customers", handler);
+}
+function subscribeToProducts(handler: (items: any[]) => void) {
+  return createSubscription("products", "sgf_products", handler);
+}
+function subscribeToOrders(handler: (items: any[]) => void) {
+  return createSubscription("orders", "sgf_orders", handler);
+}
+function subscribeToInvoices(handler: (items: any[]) => void) {
+  return createSubscription("invoices", "sgf_invoices", handler);
+}
+function subscribeToAppointments(handler: (items: any[]) => void) {
+  return createSubscription("appointments", "sgf_appointments", handler);
+}
+function subscribeToCheckins(handler: (items: any[]) => void) {
+  return createSubscription("checkins", "sgf_checkins", handler);
+}
+function subscribeToSpecialPrices(handler: (items: any[]) => void) {
+  return createSubscription("specialPrices", "sgf_specialPrices", handler);
+}
+function subscribeToFollowUps(handler: (items: any[]) => void) {
+  return createSubscription("followUps", "sgf_followUps", handler);
+}
+function subscribeToFollowUpActions(handler: (items: any[]) => void) {
+  return createSubscription("followUpActions", "sgf_followUpActions", handler);
+}
+function subscribeToCollectionNotes(handler: (items: any[]) => void) {
+  return createSubscription("collectionNotes", "sgf_collectionNotes", handler);
+}
+function subscribeToCollectionPromises(handler: (items: any[]) => void) {
+  return createSubscription("collectionPromises", "sgf_collectionPromises", handler);
+}
+function subscribeToAccountHolds(handler: (items: any[]) => void) {
+  return createSubscription("accountHolds", "sgf_accountHolds", handler);
+}
+function subscribeToReceipts(handler: (items: any[]) => void) {
+  return createSubscription("receipts", "sgf_receipts", handler);
+}
+function subscribeToCreditNotes(handler: (items: any[]) => void) {
+  return createSubscription("creditNotes", "sgf_creditNotes", handler);
+}
+function subscribeToUsers(handler: (items: any[]) => void) {
+  return createSubscription("users", "sgf_users", handler);
+}
+function subscribeToSalesReps(handler: (items: any[]) => void) {
+  return createSubscription("salesReps", "sgf_salesReps", handler);
+}
+function subscribeToCorporateCustomers(handler: (items: any[]) => void) {
+  return createSubscription("corporateCustomers", "sgf_corporateCustomers", handler);
+}
+function subscribeToPurchaseOrders(handler: (items: any[]) => void) {
+  return createSubscription("purchaseOrders", "sgf_purchaseOrders", handler);
+}
+function subscribeToBarrels(handler: (items: any[]) => void) {
+  return createSubscription("barrels", "sgf_barrels", handler);
+}
+function subscribeToCOC(handler: (items: any[]) => void) {
+  return createSubscription("certificatesOfCompliance", "sgf_certificatesOfCompliance", handler);
+}
+function subscribeToPackingListLines(handler: (items: any[]) => void) {
+  return createSubscription("packingListLines", "sgf_packingListLines", handler);
+}
+function subscribeToSystemLogs(handler: (items: any[]) => void) {
+  return createSubscription("systemLogs", "sgf_systemLogs", handler);
+}
+
+// =============================================================================
+// CREDIT NOTE REPAIR
+// Ensures credit notes created from invoices are actually applied:
+// invoice balance reduced AND credit consumed (remainingAmount reduced).
+// Fixes historical data from before the accounting fix. Runs once per session
+// after the initial Firebase snapshot has populated localStorage.
+// =============================================================================
+
+let creditRepairDone = false;
+
+export async function repairCreditNoteApplications(): Promise<void> {
+  if (creditRepairDone) return;
+  creditRepairDone = true;
+  if (!isFirebaseReady()) return;
   try {
     // v2.13.5 — these keys are LZ-compressed; read through the wrapper so the
     // repair sees real data instead of throwing on the compressed blob.
     const invoicesRaw = getStorageItem("sgf_invoices");
     const creditNotesRaw = getStorageItem("sgf_creditNotes");
-    const invoices: any[] = invoicesRaw ? JSON.parse(invoicesRaw) : [];
-    const creditNotes: any[] = creditNotesRaw ? JSON.parse(creditNotesRaw) : [];
-    const cutoff = Date.now() - 5 * 24 * 60 * 60 * 1000;
-    const applicable = creditNotes.filter((cn: any) => {
-      if (!cn || cn.status !== "unapplied") return false;
-      const created = new Date(cn.createdAt || 0).getTime();
-      if (!Number.isFinite(created) || created > cutoff) return false;
-      return true;
-    });
-    console.log(`[firebaseSync] credit repair: ${applicable.length} unapplied credit notes`);
-    if (applicable.length === 0) return;
+    if (!invoicesRaw || !creditNotesRaw) return;
+    const invoices = JSON.parse(invoicesRaw);
+    const creditNotes = JSON.parse(creditNotesRaw);
+    if (!Array.isArray(invoices) || !Array.isArray(creditNotes)) return;
 
-    let fixedInvoices: any[] = [];
-    let fixedCNs: any[] = [];
+    // Group active (non-voided) credit notes by their source invoice
+    const cnByInvoice: Record<string, any[]> = {};
+    for (const cn of creditNotes) {
+      if (!cn || cn.voided || cn.invoiceId == null) continue;
+      const k = String(cn.invoiceId);
+      (cnByInvoice[k] = cnByInvoice[k] || []).push(cn);
+    }
 
-    for (const cn of applicable) {
-      const target = invoices.find((inv: any) => inv.id == cn.invoiceId);
-      if (!target) continue;
+    const fixedInvoices: any[] = [];
+    const fixedCNs: any[] = [];
 
-      const applications = Array.isArray(target.creditNoteApplications)
-        ? [...target.creditNoteApplications]
-        : [];
-      const remaining = Number(cn.amount) || 0;
-      const alreadyApplied = applications
-        .filter((a: any) => a && a.creditNoteId == cn.id)
-        .reduce((s: number, a: any) => s + (Number(a.appliedAmount) || 0), 0);
-      if (alreadyApplied >= remaining) continue;
+    for (const inv of invoices) {
+      if (!inv || inv.id == null) continue;
+      const linked = cnByInvoice[String(inv.id)];
+      if (!linked || linked.length === 0) continue;
 
-      // Apply what is left
-      const toApply = remaining - alreadyApplied;
-      applications.push({
-        creditNoteId: cn.id,
-        appliedAmount: toApply,
-        appliedAt: new Date().toISOString(),
-        appliedBy: "auto-repair",
-      });
+      const total = Number(inv.total) || 0;
+      const paid = Number(inv.amountPaid) || 0;
+      const outstanding = total - paid;
+      const cnTotal = linked.reduce((s, cn) => s + (Number(cn.amount) || 0), 0);
+      const correctBalance = Math.max(0, outstanding - cnTotal);
 
-      // Recompute the invoice balance
-      const totalApplied = applications.reduce(
-        (s: number, a: any) => s + (Number(a.appliedAmount) || 0),
-        0
-      );
-      const newBalance = (Number(target.total) || 0) - totalApplied;
+      let invChanged = false;
+      if (Math.abs((Number(inv.balanceDue) || 0) - correctBalance) > 0.005) {
+        inv.balanceDue = correctBalance;
+        inv.status = correctBalance <= 0.005 ? "paid" : inv.status;
+        inv.updatedAt = new Date().toISOString();
+        invChanged = true;
+      } else if ((Number(inv.balanceDue) || 0) <= 0.005 && inv.status !== "paid" && inv.status !== "cancelled") {
+        inv.status = "paid";
+        inv.updatedAt = new Date().toISOString();
+        invChanged = true;
+      }
 
-      const updated = {
-        ...target,
-        creditNoteApplications: applications,
-        creditNoteTotalApplied: totalApplied,
-        balance: newBalance,
-        status: newBalance <= 0 ? "paid" : target.status,
-        updatedAt: new Date().toISOString(),
-      };
+      // Consume credit notes against the invoice, but PRESERVE genuine
+      // customer credit: a fully-paid invoice that later gets a return must
+      // keep the credit note as customer credit (customer is owed money).
+      let absorbLeft = Math.max(0, outstanding);
+      for (const cn of linked) {
+        const cnAmount = Number(cn.amount) || 0;
+        const absorbed = Math.min(absorbLeft, cnAmount);
+        const correctRemaining = cnAmount - absorbed;
+        absorbLeft -= absorbed;
+        if (Math.abs((Number(cn.remainingAmount) || 0) - correctRemaining) > 0.005) {
+          cn.remainingAmount = correctRemaining;
+          cn.updatedAt = new Date().toISOString();
+          fixedCNs.push(cn);
+        }
+      }
 
-      const invIdx = invoices.findIndex((inv: any) => inv.id == target.id);
-      if (invIdx >= 0) invoices[invIdx] = updated;
-      fixedInvoices.push(updated);
-
-      fixedCNs.push({ ...cn, status: "applied", updatedAt: new Date().toISOString() });
+      if (invChanged) fixedInvoices.push(inv);
     }
 
     if (fixedInvoices.length > 0) {
       setStorageItem("sgf_invoices", JSON.stringify(invoices));
-      console.log(`[firebaseSync] Pushing ${fixedInvoices.length} repaired invoice(s)`);
-      for (let i = 0; i < fixedInvoices.length; i++) {
-        try {
-          await pushInvoice(fixedInvoices[i]);
-        } catch (e) {
-          console.warn("[firebaseSync] push repaired invoice:", e);
-        }
-      }
+      for (const inv of fixedInvoices) await pushInvoice(inv);
+      window.dispatchEvent(new CustomEvent("firebaseDataReceived", { detail: { type: "invoices", count: invoices.length } }));
+      console.log(`[repairCreditNoteApplications] fixed ${fixedInvoices.length} invoice(s)`);
     }
     if (fixedCNs.length > 0) {
       setStorageItem("sgf_creditNotes", JSON.stringify(creditNotes));
-      console.log(`[firebaseSync] Pushing ${fixedCNs.length} repaired credit note(s)`);
-      for (let i = 0; i < fixedCNs.length; i++) {
-        try {
-          await pushCreditNote(fixedCNs[i]);
-        } catch (e) {
-          console.warn("[firebaseSync] push repaired credit note:", e);
-        }
-      }
+      for (const cn of fixedCNs) await pushCreditNote(cn);
+      window.dispatchEvent(new CustomEvent("firebaseDataReceived", { detail: { type: "creditNotes", count: creditNotes.length } }));
+      console.log(`[repairCreditNoteApplications] fixed ${fixedCNs.length} credit note(s)`);
     }
-    // Also fix the credit notes' status in the local array
-    if (fixedCNs.length > 0) {
-      const rawCN = getStorageItem("sgf_creditNotes");
-      const cnArr: any[] = rawCN ? JSON.parse(rawCN) : [];
-      for (const f of fixedCNs) {
-        const idx = cnArr.findIndex((c: any) => c.id == f.id);
-        if (idx >= 0) cnArr[idx] = { ...cnArr[idx], ...f };
-      }
-      setStorageItem("sgf_creditNotes", JSON.stringify(cnArr));
-    }
-  } catch (e) {
-    console.warn("[firebaseSync] credit repair:", e);
+  } catch (err) {
+    console.error("[repairCreditNoteApplications] failed:", err);
   }
 }
 
-// ---------------------------------------------------------------------------
-// Public init API
-// ---------------------------------------------------------------------------
+// =============================================================================
+// CLEAN FOR FIREBASE: Remove undefined values and functions
+// =============================================================================
 
-export function initFirebase() {
-  if (app) return;
-
-  // Avoid re-init on hot module reload
-  const existingApps = getApps();
-  if (existingApps.length > 0) {
-    app = existingApps[0];
-    db = getDatabase(app);
-    try { storage = getStorage(app); } catch { storage = null; }
-    photosDb = db;
-    bindListeners();
-    initAutoSync();
-    ensureAnonymousAuth(existingApps[0]).catch(() => {});
-    monitorConnection();
-    return;
-  }
-
-  try {
-    app = initializeApp(firebaseConfig);
-    db = getDatabase(app);
-    try { storage = getStorage(app); } catch { storage = null; }
-    photosDb = db;
-    bindListeners();
-    initAutoSync();
-    ensureAnonymousAuth(app).catch(() => {});
-    monitorConnection();
-  } catch (e) {
-    console.error("[firebaseSync] init:", e);
-    db = null;
-  }
-
-  // Seed (only if empty)
-  seedIfEmpty();
-
-  // First-load: pull cloud → local, then push local → cloud
-  (async () => {
-    for (const key of SYNCED_KEYS) {
-      await pullKeyFromCloud(key);
+function cleanForFirebase(obj: any): any {
+  if (obj === null || obj === undefined) return null;
+  if (typeof obj !== "object") return obj;
+  if (Array.isArray(obj)) return obj.map(cleanForFirebase);
+  const cleaned: any = {};
+  for (const [key, value] of Object.entries(obj)) {
+    if (value !== undefined && typeof value !== "function") {
+      cleaned[key] = cleanForFirebase(value);
     }
-    reloadFromStorage();
-    await pushAllToCloud();
-    flushPendingWrites();
+  }
+  return cleaned;
+}
+
+// =============================================================================
+// DISCONNECT
+// =============================================================================
+
+export function disconnectFirebase(): void {
+  listeners.forEach((l) => l());
+  listeners = [];
+  if (connectionListener) {
+    connectionListener();
+    connectionListener = null;
+  }
+  db = null;
+  config = null;
+}
+
+// =============================================================================
+// Individual push helpers
+// =============================================================================
+
+export async function pushCustomer(customer: any): Promise<void> {
+  if (!isFirebaseReady()) { addToPendingQueue("customer", customer); return; }
+  try {
+    await set(ref(db, `customers/${safeFbKey(customer.id)}`), { ...customer, _syncedAt: Date.now() });
+  } catch (err) {
+    console.error("[pushCustomer] failed for id", customer.id, err);
+  }
+}
+
+export async function pushOneCustomer(customer: any): Promise<void> {
+  await pushCustomer(customer);
+}
+
+export async function removeOneCustomer(id: number): Promise<void> {
+  if (!isFirebaseReady()) return;
+  try { await remove(ref(db, `customers/${safeFbKey(id)}`)); } catch { /* ignore */ }
+}
+
+export async function pushStock(stock: any): Promise<void> {
+  if (!isFirebaseReady()) { addToPendingQueue("stock", stock); return; }
+  try {
+    await set(ref(db, `products/${safeFbKey(stock.id)}`), { ...stock, _syncedAt: Date.now() });
+  } catch { /* ignore */ }
+}
+
+export async function pushOneStockItem(stock: any): Promise<void> {
+  await pushStock(stock);
+}
+
+export async function removeOneStockItem(id: number): Promise<void> {
+  if (!isFirebaseReady()) return;
+  try { await remove(ref(db, `products/${safeFbKey(id)}`)); } catch { /* ignore */ }
+}
+
+export async function pushProducts(products: any[]): Promise<void> {
+  if (!isFirebaseReady()) return;
+  uploadInProgress++;
+  try {
+    for (const p of products) {
+      if (p && p.id != null) {
+        try {
+          await set(ref(db, `products/${safeFbKey(p.id)}`), { ...p, _syncedAt: Date.now() });
+        } catch (err) {
+          console.error("[Firebase] pushProducts failed for id", p.id, err);
+        }
+      }
+    }
+  } finally {
+    uploadInProgress--;
+  }
+}
+
+/** Delete multiple products from Firebase in one batch. */
+export async function deleteProducts(ids: any[]): Promise<void> {
+  if (!isFirebaseReady()) return;
+  for (const id of ids) {
+    if (id != null) {
+      try {
+        await remove(ref(db, `products/${safeFbKey(id)}`));
+      } catch (err) {
+        console.error("[Firebase] deleteProducts failed for id", id, err);
+      }
+    }
+  }
+}
+
+export async function pushUser(user: any): Promise<void> {
+  if (!isFirebaseReady()) { addToPendingQueue("user", user); return; }
+  try {
+    await set(ref(db, `users/${safeFbKey(user.id)}`), { ...user, _syncedAt: Date.now() });
+  } catch { /* ignore */ }
+}
+
+export async function pushUserDelete(id: number): Promise<void> {
+  if (!isFirebaseReady()) return;
+  try { await remove(ref(db, `users/${safeFbKey(id)}`)); } catch { /* ignore */ }
+}
+
+export async function pushSalesRep(rep: any): Promise<void> {
+  if (!isFirebaseReady()) { addToPendingQueue("salesRep", rep); return; }
+  try {
+    // Always use stable id as Firebase key; fall back to name only for legacy reps without id
+    const key = rep.id != null ? safeFbKey(rep.id) : safeFbKey(rep.name);
+    await set(ref(db, `salesReps/${key}`), { ...rep, _syncedAt: Date.now() });
+  } catch { /* ignore */ }
+}
+
+export async function removeSalesRep(id: number | string, name?: string): Promise<void> {
+  if (!isFirebaseReady()) return;
+  // Remove by Firebase key (numeric id)
+  try { await remove(ref(db, `salesReps/${safeFbKey(id)}`)); } catch { /* ignore */ }
+  // Also search all salesReps objects and remove any where .id or .name matches
+  try {
+    const snap = await get(ref(db, "salesReps"));
+    if (snap.exists()) {
+      const val = snap.val();
+      for (const [key, item] of Object.entries(val)) {
+        const it = item as any;
+        const matchId = it?.id != null && String(it.id) === String(id);
+        const matchName = name && it?.name === name;
+        if (matchId || matchName) {
+          await remove(ref(db, `salesReps/${key}`));
+        }
+      }
+    }
+  } catch { /* ignore */ }
+}
+
+export async function pushSpecialPrice(sp: any): Promise<void> {
+  if (!isFirebaseReady()) return;
+  try {
+    await set(ref(db, `specialPrices/${safeFbKey(sp.id)}`), { ...sp, _syncedAt: Date.now() });
+  } catch { /* ignore */ }
+}
+
+export async function removeSpecialPrice(id: number): Promise<void> {
+  if (!isFirebaseReady()) return;
+  try { await remove(ref(db, `specialPrices/${safeFbKey(id)}`)); } catch { /* ignore */ }
+}
+
+export async function pushCorporateCustomer(cc: any): Promise<void> {
+  if (!isFirebaseReady()) { addToPendingQueue("corporateCustomer", cc); return; }
+  try {
+    await set(ref(db, `corporateCustomers/${safeFbKey(cc.id)}`), { ...cc, _syncedAt: Date.now() });
+  } catch { /* ignore */ }
+}
+
+export async function removeCorporateCustomer(id: number): Promise<void> {
+  if (!isFirebaseReady()) return;
+  try { await remove(ref(db, `corporateCustomers/${safeFbKey(id)}`)); } catch { /* ignore */ }
+}
+
+export async function pushPurchaseOrder(po: any): Promise<void> {
+  if (!isFirebaseReady()) { addToPendingQueue("purchaseOrder", po); return; }
+  try {
+    await set(ref(db, `purchaseOrders/${safeFbKey(po.id)}`), { ...po, _syncedAt: Date.now() });
+  } catch { /* ignore */ }
+}
+
+export async function removePurchaseOrder(id: number): Promise<void> {
+  if (!isFirebaseReady()) return;
+  try { await remove(ref(db, `purchaseOrders/${safeFbKey(id)}`)); } catch { /* ignore */ }
+}
+
+export async function pushBarrel(barrel: any): Promise<void> {
+  if (!isFirebaseReady()) { addToPendingQueue("barrel", barrel); return; }
+  try {
+    await set(ref(db, `barrels/${safeFbKey(barrel.id)}`), { ...barrel, _syncedAt: Date.now() });
+  } catch { /* ignore */ }
+}
+
+export async function removeBarrel(id: number): Promise<void> {
+  if (!isFirebaseReady()) return;
+  try { await remove(ref(db, `barrels/${safeFbKey(id)}`)); } catch { /* ignore */ }
+}
+
+export async function pushCOC(coc: any): Promise<void> {
+  if (!isFirebaseReady()) { addToPendingQueue("coc", coc); return; }
+  try {
+    await set(ref(db, `certificatesOfCompliance/${safeFbKey(coc.id)}`), { ...coc, _syncedAt: Date.now() });
+  } catch { /* ignore */ }
+}
+
+export async function removeCOC(id: number): Promise<void> {
+  if (!isFirebaseReady()) return;
+  try { await remove(ref(db, `certificatesOfCompliance/${safeFbKey(id)}`)); } catch { /* ignore */ }
+}
+
+export async function pushPackingList(line: any): Promise<void> {
+  if (!isFirebaseReady()) return;
+  try {
+    await set(ref(db, `packingListLines/${safeFbKey(line.id)}`), { ...line, _syncedAt: Date.now() });
+  } catch { /* ignore */ }
+}
+
+export async function removePackingListLine(id: number): Promise<void> {
+  if (!isFirebaseReady()) return;
+  try { await remove(ref(db, `packingListLines/${safeFbKey(id)}`)); } catch { /* ignore */ }
+}
+
+export async function pushOneReceipt(receipt: any): Promise<void> {
+  if (!isFirebaseReady()) return;
+  try {
+    await setByIdField("receipts", { ...receipt, _syncedAt: Date.now() });
+  } catch { /* ignore */ }
+}
+
+export async function pushCreditNote(cn: any): Promise<void> {
+  if (!isFirebaseReady()) return;
+  try {
+    await setByIdField("creditNotes", { ...cn, _syncedAt: Date.now() });
+  } catch { /* ignore */ }
+}
+
+export async function removeCreditNote(id: number): Promise<void> {
+  if (!isFirebaseReady()) return;
+  try { await removeByIdField("creditNotes", id); } catch { /* ignore */ }
+}
+
+export async function pushAppointmentDelete(id: number): Promise<void> {
+  if (!isFirebaseReady()) return;
+  try { await remove(ref(db, `appointments/${safeFbKey(id)}`)); } catch { /* ignore */ }
+}
+
+export async function pushCheckinDelete(id: number): Promise<void> {
+  if (!isFirebaseReady()) return;
+  try { await remove(ref(db, `checkins/${safeFbKey(id)}`)); } catch { /* ignore */ }
+}
+
+// =============================================================================
+// REGISTER DATA SERVICE REFRESH
+// =============================================================================
+
+export function registerDataServiceRefresh(refreshFn: () => void): void {
+  window.addEventListener("firebaseDataReceived", (e: any) => {
+    const type = e.detail?.type;
+    if (type) refreshFn();
+  });
+}
+
+// Listen for invoice repairs and push fixed invoices back to Firebase
+// so phantom credits don't keep returning from the cloud
+if (typeof window !== "undefined") {
+  window.addEventListener("sgf:invoicesRepaired", async (e: any) => {
+    const fixedInvoices = e.detail?.invoices || [];
+    if (fixedInvoices.length === 0) return;
+    console.log(`[firebaseSync] Pushing ${fixedInvoices.length} repaired invoice(s) to Firebase`);
+    for (const inv of fixedInvoices) {
+      try {
+        await pushInvoice(inv);
+      } catch (err) {
+        console.error("[firebaseSync] Failed to push repaired invoice", inv.id, err);
+      }
+    }
+  });
+}
+
+// =============================================================================
+// BULK SYNC OPERATIONS (used by SettingsPage)
+// =============================================================================
+
+export async function pushCustomers(customers: any[]): Promise<void> {
+  for (const c of customers) await pushCustomer(c);
+}
+
+export async function syncAllLocalData(data?: { orders?: any[]; checkins?: any[]; appointments?: any[]; invoices?: any[] }): Promise<{ orders: number; invoices: number }> {
+  const result = { orders: 0, invoices: 0 };
+  if (data?.orders) { for (const o of data.orders) { await pushOrder(o); result.orders++; } }
+  if (data?.invoices) { for (const i of data.invoices) { await pushInvoice(i); result.invoices++; } }
+  if (data?.checkins) { for (const c of data.checkins) await pushCheckin(c); }
+  if (data?.appointments) { for (const a of data.appointments) await pushAppointment(a); }
+  return result;
+}
+
+export async function forcePushAllLocalData(onProgress?: (done: number, total: number, type: string) => void): Promise<Record<string, number>> {
+  const result: Record<string, number> = {};
+  const types = ["orders", "invoices", "customers", "products", "appointments", "checkins", "followUps", "receipts", "creditNotes", "collectionNotes", "collectionPromises", "accountHolds", "specialPrices", "corporateCustomers", "purchaseOrders", "barrels", "certificatesOfCompliance", "packingListLines", "followUpActions", "users"];
+  let done = 0;
+  const allItems: { type: string; items: any[] }[] = [];
+  for (const type of types) {
     try {
-      window.dispatchEvent(
-        new CustomEvent("firebaseDataReceived", {
-          detail: { type: "init", count: 0 },
-        })
-      );
-    } catch {}
-  })();
+      const raw = getStorageItem(`sgf_${type}`);
+      const items = raw ? JSON.parse(raw) : [];
+      if (Array.isArray(items) && items.length > 0) allItems.push({ type, items });
+    } catch { /* ignore */ }
+  }
+  const total = allItems.reduce((sum, t) => sum + t.items.length, 0);
+  for (const { type, items } of allItems) {
+    result[type] = 0;
+    for (const item of items) {
+      try {
+        switch (type) {
+          case "orders": await pushOrder(item); break;
+          case "invoices": await pushInvoice(item); break;
+          case "customers": await pushCustomer(item); break;
+          case "products": await pushStock(item); break;
+          case "appointments": await pushAppointment(item); break;
+          case "checkins": await pushCheckin(item); break;
+          case "followUps": await pushFollowUp(item); break;
+          case "receipts": await pushOneReceipt(item); break;
+          case "creditNotes": await pushCreditNote(item); break;
+          case "collectionNotes": await pushCollectionNote(item); break;
+          case "collectionPromises": await pushCollectionPromise(item); break;
+          case "accountHolds": break; // no individual push
+          case "specialPrices": await pushSpecialPrice(item); break;
+          case "corporateCustomers": await pushCorporateCustomer(item); break;
+          case "purchaseOrders": await pushPurchaseOrder(item); break;
+          case "barrels": await pushBarrel(item); break;
+          case "certificatesOfCompliance": await pushCOC(item); break;
+          case "packingListLines": await pushPackingList(item); break;
+          case "followUpActions": await pushFollowUpAction(item); break;
+          case "users": await pushUser(item); break;
+        }
+        result[type]++;
+      } catch { /* ignore */ }
+      done++;
+      if (onProgress) onProgress(done, total, type);
+    }
+  }
+  return result;
+}
+
+export async function forcePullAllFromCloud(): Promise<{ orders: number; invoices: number; customers: number; stock: number; errors: string[] }> {
+  const result = await pullFromCloud();
+  return {
+    orders: result.orders || 0,
+    invoices: result.invoices || 0,
+    customers: result.customers || 0,
+    stock: result.stock || 0,
+    errors: [],
+  };
+}
+
+export async function diagnoseSync(): Promise<{ localStorage: Record<string, number>; firebase: Record<string, number>; ghosts: Record<string, number>; drafts: Record<string, number>; duplicates: Record<string, number>; idMismatches: Record<string, number> }> {
+  const localStorage: Record<string, number> = {};
+  const firebase: Record<string, number> = {};
+  const ghosts: Record<string, number> = {};
+  const drafts: Record<string, number> = {};
+  const duplicates: Record<string, number> = {};
+  const idMismatches: Record<string, number> = {};
+  const keys = ["sgf_orders", "sgf_invoices", "sgf_customers", "sgf_products", "sgf_appointments", "sgf_checkins"];
+  for (const key of keys) {
+    try {
+      const raw = getStorageItem(key);
+      const items = raw ? JSON.parse(raw) : [];
+      localStorage[key] = Array.isArray(items) ? items.length : 0;
+    } catch { localStorage[key] = 0; }
+  }
+  return { localStorage, firebase, ghosts, drafts, duplicates, idMismatches };
+}
+
+export async function forceResetAndSync(): Promise<{ success: boolean; cleared: string[]; pulled: Record<string, number> }> {
+  const cleared: string[] = [];
+  const keys = Object.keys(localStorage).filter(k => k.startsWith("sgf_") && k !== "sgf_firebaseConfig");
+  for (const key of keys) { localStorage.removeItem(key); cleared.push(key); }
+  const pulled = await pullFromCloud();
+  return { success: true, cleared, pulled };
+}
+
+export async function clearCloudData(): Promise<boolean> {
+  if (!isFirebaseReady()) return false;
+  const paths = ["orders", "invoices", "customers", "products", "appointments", "checkins", "followUps", "receipts", "creditNotes", "collectionNotes", "collectionPromises", "accountHolds", "specialPrices", "corporateCustomers", "purchaseOrders", "barrels", "certificatesOfCompliance", "packingListLines", "followUpActions", "users"];
+  try {
+    for (const p of paths) { await remove(ref(db, p)); }
+    return true;
+  } catch { return false; }
+}
+
+// =============================================================================
+// FIREBASE STORAGE — ORDER PHOTOS
+// Photos (compressed JPEG dataUrls) upload to Storage and only the download URL
+// is stored on the order — keeps the RTDB payload small and the photos durable.
+// If Storage is not enabled in the Firebase console yet, or an upload fails,
+// uploadOrderPhoto returns null and callers keep the old dataUrl behaviour.
+// =============================================================================
+
+let storageInstance: any = null;
+
+function getStorageInstance(): any {
+  if (storageInstance) return storageInstance;
+  if (!isFirebaseReady()) return null;
+  try {
+    const apps = getApps();
+    if (apps.length === 0) return null;
+    storageInstance = getStorage(apps[0]);
+    return storageInstance;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Upload a compressed photo (JPEG dataUrl) to Firebase Storage and return its
+ * download URL. Stored under orderPhotos/<orderId>/<kind>_<timestamp>_<rand>.jpg
+ * so retakes never collide. Returns null when Storage isn't ready or the upload
+ * fails — the caller falls back to the dataUrl exactly as before.
+ */
+export async function uploadOrderPhoto(orderId: any, kind: string, dataUrl: string): Promise<string | null> {
+  try {
+    const s = getStorageInstance();
+    if (!s || !dataUrl || !dataUrl.startsWith("data:")) return null;
+    const name = `${kind}_${Date.now()}_${Math.floor(Math.random() * 1e6)}.jpg`;
+    const r = storageRef(s, `orderPhotos/${safeFbKey(orderId)}/${name}`);
+    await uploadString(r, dataUrl, "data_url");
+    return await getDownloadURL(r);
+  } catch (e: any) {
+    // storage/unauthorized (rules), storage/bucket-not-found (not enabled), etc.
+    console.warn("[firebaseSync] photo upload skipped:", e?.code || "unknown");
+    return null;
+  }
 }

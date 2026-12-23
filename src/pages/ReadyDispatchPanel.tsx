@@ -39,9 +39,9 @@ export default function ReadyDispatchPanel() {
   const { data: invoices } = trpc.invoice.list.useQuery();
 
   const all = (orders || []) as any[];
-  // Samples are collected by the sales rep at the factory (Samples tab) — no
-  // planned route, no trip sheet, no on-route notification for samples.
-  // Customer-collect orders are also handed over at the factory, not dispatched.
+  // Samples are collected by the sales rep at the factory (Samples tab) —
+  // never dispatched. Customer-collect orders are handed over at the factory
+  // too — they stay off the dispatch board and the driver's trip sheet.
   const readyOrders = all
     .filter((o: any) => o.orderType !== "quote" && o.orderType !== "sample" && o.collectionMethod !== "customer_collect" && o.status === "ready")
     .sort((a: any, b: any) => {
@@ -109,7 +109,7 @@ export default function ReadyDispatchPanel() {
   function notifyText(order: any) {
     const cust = getCustomer(order.customerId);
     const inv = invoiceFor(order.id);
-    const firstName = (cust?.name || order.customerName || "there").split(" ")[0];
+    const firstName = (cust?.name || order.customerName || "there").split(" "0);
     const isSample = order.orderType === "sample";
     const amount = isSample ? 0 : Number(order.total || 0);
     return [

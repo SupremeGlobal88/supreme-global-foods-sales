@@ -8,16 +8,18 @@ import {
 } from "lucide-react";
 
 /**
- * PHASE 3 — READY & DISPATCH PANEL (office)
- * Lists orders in "ready" status and lets the office:
- *  - generate SGF invoices for selected ready orders (non-sample only)
- *  - send ON ROUTE notifications (WhatsApp / email) as the truck leaves,
- *    walking through each stop one by one
- *  - print the driver's trip sheet
- * Sample orders stay on this board (they still flow office -> factory ->
- * ready) so the office keeps full visibility — but they can never generate
- * an invoice (zero-total guard lives in generateInvoices) and their on-route
- * message always says "sample — no charge".
+ * CLUSTER 3 (TAB3) — READY FOR DELIVERY: INVOICING & DISPATCH
+ * The script flow for orders in Ready:
+ *  1. ADMIN selects the orders going out today (checkboxes).
+ *  2. ADMIN takes a picture of each customer order — the photo is linked to
+ *     the SGF/RC invoice generated for that order (dispatchPhoto on order +
+ *     stamped onto the invoice record).
+ *  3. Generate Invoices — creates SGF/RC invoices through the app's normal
+ *     invoice engine (unchanged accounting rules) and pushes to Firebase.
+ *  4. Notify customers — "on route" WhatsApp/Email walkthrough, one stop at a
+ *     time (Q9 walkthrough), so every customer knows their delivery is coming.
+ * Cluster 4 (COD seals): COD stops show the sealed-bag instruction in the
+ * notify text and the trip sheet notes.
  */
 
 export default function ReadyDispatchPanel() {
@@ -122,7 +124,7 @@ export default function ReadyDispatchPanel() {
 
   function notifyEmail(order: any) {
     const cust = getCustomer(order.customerId);
-    window.open(`mailto:${cust.email}?subject=${encodeURIComponent(`Your order is on route — ${order.orderNumber} (${inv?.invoiceNumber || ""})`)}&body=${encodeURIComponent(notifyText(order))}`, "_self");
+    window.open(`mailto:${cust.email}?subject=${encodeURIComponent(`Your order is on route — ${order.orderNumber} (${invoiceFor(order.id)?.invoiceNumber || ""})`)}&body=${encodeURIComponent(notifyText(order))}`, "_self");
   }
 
   /** Print the driver's trip sheet (paperless-by-default app, printable on demand). */
@@ -139,7 +141,7 @@ export default function ReadyDispatchPanel() {
         <td>${cust?.name || o.customerName || "N/A"}</td>
         <td>${o.deliveryAddress || cust?.physicalAddress || "—"}</td>
         <td style="text-align:right">${o.orderType === "sample" ? "SAMPLE" : `R ${Number(o.total || 0).toLocaleString("en-ZA", { minimumFractionDigits: 2 })}`}</td>
-        <td>${o.paymentTerms === "cod" && o.orderType !== "sample" ? `Amount: R ${Number(o.total || 0).toLocaleString("en-ZA", { minimumFractionDigits: 2 })} (COD — received).` : ""}</td>
+        <td>${o.paymentTerms === "cod" && o.orderType !== "sample" ? `COD R ${Number(o.total || 0).toLocaleString("en-ZA", { minimumFractionDigits: 2 })} — driver collects a sealed money bag; seal number recorded on the order.` : ""}</td>
       </tr>`;
     }).join("");
     win.document.write(`<!doctype html><html><head><title>Supreme Global Foods — Trip Sheet</title>

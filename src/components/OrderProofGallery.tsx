@@ -1,7 +1,9 @@
+import { openPhotoViewer } from "@/lib/photoViewer";
+
 /**
  * v2.14.1 — every photo and signature recorded against an order, in one
- * place. Every item opens full size in a new tab (save / copy / print from
- * there) — thumbnails are never the only view.
+ * place. Every item opens full size in the app's built-in viewer (save /
+ * copy from there) — thumbnails are never the only view.
  *   Photos: dispatch photo (office), delivery photos (driver), collection
  *           photo (factory collect).
  *   Signatures: customer delivery signature, customer collection signature.
@@ -29,7 +31,7 @@ export default function OrderProofGallery({ order }: { order: any }) {
       </div>
       <div className="flex flex-wrap gap-2">
         {photos.map((p, i) => (
-          <button key={`ph${i}`} type="button" onClick={() => window.open(p.src, "_blank")} title={`${p.label} — click to open full size`} style={item}>
+          <button key={`ph${i}`} type="button" onClick={() => openPhotoViewer(p.src, p.label)} title={`${p.label} — click to open full size`} style={item}>
             <img src={p.src} alt={p.label} style={{ width: 56, height: 56, objectFit: "cover", borderRadius: 4, display: "block" }} />
             <div className="text-[9px] font-body mt-1" style={{ color: "#8A8B8C", maxWidth: 56, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
               {p.label}
@@ -37,7 +39,7 @@ export default function OrderProofGallery({ order }: { order: any }) {
           </button>
         ))}
         {signatures.map((s, i) => (
-          <button key={`sg${i}`} type="button" onClick={() => window.open(s.src, "_blank")} title={`${s.label} — click to open full size`} style={item}>
+          <button key={`sg${i}`} type="button" onClick={() => openPhotoViewer(s.src, s.label)} title={`${s.label} — click to open full size`} style={item}>
             <img src={s.src} alt={s.label} style={{ width: 56, height: 56, objectFit: "contain", borderRadius: 4, display: "block", backgroundColor: "#141516" }} />
             <div className="text-[9px] font-body mt-1" style={{ color: "#8A8B8C", maxWidth: 56, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
               {s.label}

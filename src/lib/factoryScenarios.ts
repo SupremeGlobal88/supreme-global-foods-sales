@@ -25,6 +25,20 @@ import { pushOrder, pushProducts, pushInvoice, pushAudit } from "./firebaseSync"
  *   goods to sellable or discards them. A credit note (RC invoice, balanceDue
  *   0) is issued automatically and linked to the order.
  *
+ * ITEM 7 — AT-THE-DOOR DELIVERY EXCEPTIONS
+ *   Driver/rep raises an exception (refused / damaged / short / partial) with
+ *   photos + reason; the order moves to status "delivery_exception" so the
+ *   office can see it. The office resolves: re-deliver, mark delivered, or
+ *   cancel (write-off). Exceptions NEVER auto-create returns.
+ *
+ * SCRIPT g.iv–vii — AT-THE-DOOR RETURNS / EXCHANGES
+ *   Driver/rep selects the invoice, items + quantities, reason, photo of the
+ *   returned stock and collects BOTH signatures (customer + rep). The entry
+ *   lands pending manager approval — approve: goods to holding, credit note
+ *   issued, exchanges handled (same-item swap = no money moves; different
+ *   item = replacement lines on the order + invoice rebalanced, difference
+ *   outstanding). The factory restocks from holding via reviewHolding().
+ *
  * Q7 — buildOrderTrail() renders the full lifecycle (captured → picking →
  *   ready → delivered/collected → invoiced → paid) for the traceability view.
  *
@@ -561,6 +575,308 @@ async function utilsLikeInvalidate() {
   return;
 }
 
+// ---------- SCRIPT g.iv–vii — AT-THE-DOOR RETURNS / EXCHANGES ----------
+
+export interface DoorReturnItem {
+  itemIndex: number; // index into the ORDER's items array
+  qty: number;
+  reason: string;
+}
+
+export interface DoorExchangeItem {
+  stockItemId: any;
+  productName: string;
+  qty: number;
+  unitPrice: number;
+  unitLabel?: string | null;
+  conversion?: number;
+}
+
+export interface DoorReturnInput {
+  invoiceId: any;
+  items: DoorReturnItem[];
+  exchangeType: "none" | "same" | "different";
+  exchangeItems: DoorExchangeItem[] | null; // for "different"
+  photo: string | null;
+  customerSignature: string | null;
+  repSignature: string | null;
+}
+
+/**
+ * DRIVER / REP AT THE CUSTOMER (script g.iv–vii):
+ * selects the invoice, the items + quantities coming back, the reason, a
+ * photo of the returned stock, and collects BOTH signatures (customer + rep).
+ * The entry lands as `doorReturns[].status = "pending_approval"` — a manager
+ * or super admin must approve before any goods move or any credit note is
+ * issued. NOTHING happens automatically.
+ */
+export async function recordDoorReturn(
+  input: DoorReturnInput,
+  byUser: string
+): Promise<{ ok: boolean; message: string; pendingId?: number }> {
+  try {
+    const invoices = readStore("sgf_invoices");
+    const invoice = invoices.find((i: any) => i.id == input.invoiceId && i.status !== "cancelled" && !i.creditNote);
+    if (!invoice) return { ok: false, message: "Select a valid invoice first." };
+    const { all, idx, order } = findOrder(invoice.orderId);
+    if (!order) return { ok: false, message: "The order for that invoice was not found." };
+    if (!input.customerSignature) return { ok: false, message: "The customer must sign for the return/exchange." };
+    if (!input.repSignature) return { ok: false, message: "You (the rep/driver) must sign too." };
+    if (!input.photo) return { ok: false, message: "Take a photo of the returned stock." };
+
+    const returned: any[] = [];
+    for (const r of input.items || []) {
+      const it = (order.items || [])[r.itemIndex];
+      if (!it) continue;
+      const qty = Number(r.qty);
+      if (!Number.isFinite(qty) || qty <= 0) continue;
+      if (qty > (Number(it.quantity) || 0)) {
+        return { ok: false, message: `Cannot return ${qty} of ${it.productName} — only ${it.quantity} on the invoice.` };
+      }
+      returned.push({
+        stockItemId: it.stockItemId,
+        productName: it.productName || "Unknown product",
+        qty,
+        unitLabel: it.unitLabel || null,
+        unitPrice: Number(it.unitPrice) || 0,
+        reason: r.reason || "No reason given",
+      });
+    }
+    if (returned.length === 0) return { ok: false, message: "Enter a quantity for at least one returned item." };
+
+    if (input.exchangeType === "different" && !(input.exchangeItems || []).length) {
+      return { ok: false, message: "Select the replacement item(s) for the exchange." };
+    }
+    if (input.exchangeType === "same") {
+      const first = returned[0];
+      if (returned.length !== 1) return { ok: false, message: "A same-item swap must return exactly one line — record multiple lines as separate returns." };
+      if (!first.stockItemId) return { ok: false, message: "Same-item swap needs a stocked product line." };
+    }
+
+    const nowIso = new Date().toISOString();
+    const pendingId = Date.now() + Math.random();
+    all[idx] = {
+      ...order,
+      doorReturns: [
+        ...(order.doorReturns || []),
+        {
+          id: pendingId,
+          at: nowIso,
+          by: byUser,
+          invoiceNumber: invoice.invoiceNumber,
+          items: returned,
+          exchange: {
+            type: input.exchangeType,
+            items: input.exchangeType === "different" ? (input.exchangeItems || []) : [],
+          },
+          photo: input.photo,
+          customerSignature: input.customerSignature,
+          repSignature: input.repSignature,
+          status: "pending_approval" as "pending_approval" | "approved" | "rejected",
+        },
+      ],
+      updatedAt: nowIso,
+    };
+    writeStore("sgf_orders", all);
+    reloadFromStorage(["sgf_orders"]);
+    try { await pushOrder(all[idx]); } catch (e: any) { console.warn("[factoryScenarios] push:", e?.message); }
+    notifyOrdersChanged();
+    await audit("DOOR_RETURN", "order", order.id,
+      `Door return/exchange on ${order.orderNumber || order.id} by ${byUser} against invoice ${invoice.invoiceNumber}: ${returned.map((r: any) => `${r.qty}${r.unitLabel ? " " + r.unitLabel : ""} ${r.productName}`).join("; ")}${input.exchangeType !== "none" ? ` — EXCHANGE (${input.exchangeType === "same" ? "same-item swap" : "different item"})` : ""}. Signed by customer + rep. AWAITING MANAGER APPROVAL.`,
+      byUser);
+    return { ok: true, message: "Return/exchange recorded — it awaits manager approval before goods move or a credit note is issued.", pendingId };
+  } catch (e: any) {
+    console.warn("[factoryScenarios] door return:", e?.message);
+    return { ok: false, message: "Could not save the return/exchange — please try again." };
+  }
+}
+
+/**
+ * MANAGER / SUPER ADMIN approval of a door return (script g.iv–vii).
+ * approve:
+ *  - returned goods -> HOLDING AREA (factory restocks from holding via the
+ *    existing holding review — never straight back to sellable)
+ *  - same-item swap: replacement deducted from sellable stock now (net zero
+ *    money movement — no credit note)
+ *  - different item: replacement lines added to the order and the invoice
+ *    regenerated — customer owes the difference (outstanding on the invoice);
+ *    a credit note is issued for the returned goods (cheaper → net credit)
+ * reject: entry marked rejected, nothing moves.
+ */
+export async function reviewDoorReturn(
+  orderId: any,
+  pendingId: number,
+  action: "approve" | "reject",
+  byUser: string
+): Promise<{ ok: boolean; message: string }> {
+  try {
+    const { all, idx, order } = findOrder(orderId);
+    if (!order) return { ok: false, message: "Order not found." };
+    const entries = order.doorReturns || [];
+    const entry = entries.find((e: any) => e.id === pendingId);
+    if (!entry || entry.status !== "pending_approval") return { ok: false, message: "This return has already been reviewed." };
+
+    const nowIso = new Date().toISOString();
+
+    if (action === "reject") {
+      const updated = entries.map((e: any) => e.id === pendingId ? { ...e, status: "rejected", reviewedAt: nowIso, reviewedBy: byUser } : e);
+      all[idx] = { ...order, doorReturns: updated, updatedAt: nowIso };
+      writeStore("sgf_orders", all);
+      reloadFromStorage(["sgf_orders"]);
+      try { await pushOrder(all[idx]); } catch (e: any) { console.warn("[factoryScenarios] push:", e?.message); }
+      notifyOrdersChanged();
+      await audit("DOOR_RETURN_REJECTED", "order", orderId, `Door return on ${order.orderNumber || orderId} REJECTED by ${byUser}.`, byUser);
+      return { ok: true, message: "Return rejected — nothing was moved or credited." };
+    }
+
+    // ---------- APPROVE ----------
+    const products = readStore("sgf_products");
+    const findProd = (id: any) => products.find((p: any) => p.id == id);
+    const pushProd = async () => {
+      writeStore("sgf_products", products);
+      reloadFromStorage(["sgf_products"]);
+      try { await pushProducts(products); } catch (e: any) { console.warn("[factoryScenarios] push stock:", e?.message); }
+    };
+
+    // 1) returned goods -> holding area
+    for (const r of entry.items || []) {
+      const prod = findProd(r.stockItemId);
+      if (!prod) continue;
+      const origLine = (order.items || []).find((it: any) => it.stockItemId == r.stockItemId);
+      const units = r.qty * (Number(origLine?.conversion) || 1);
+      prod.holdingQty = round2((Number(prod.holdingQty) || 0) + units);
+      prod.holdingHistory = [
+        ...(prod.holdingHistory || []),
+        { at: nowIso, by: byUser, qty: units, action: "to_holding", orderId, note: `Door return on ${order.orderNumber || orderId} (invoice ${entry.invoiceNumber})` },
+      ];
+    }
+    await pushProd();
+
+    let creditNoteNumber: string | null = null;
+    let invoiceNumber: string | null = null;
+
+    if (entry.exchange?.type === "same") {
+      // 2a) same-item swap: replacement leaves sellable stock now; the
+      // returned unit sits in holding for the factory to restock or discard.
+      const r = entry.items[0];
+      const prod = findProd(r.stockItemId);
+      if (prod) {
+        const origLine = (order.items || []).find((it: any) => it.stockItemId == r.stockItemId);
+        const units = r.qty * (Number(origLine?.conversion) || 1);
+        prod.quantity = round2((Number(prod.quantity) || 0) - units);
+        prod.holdingHistory = [
+          ...(prod.holdingHistory || []),
+          { at: nowIso, by: byUser, qty: units, action: "swap_out", orderId, note: `Same-item swap out on ${order.orderNumber || orderId}` },
+        ];
+      }
+      await pushProd();
+    } else if (entry.exchange?.type === "different") {
+      // 2b) different item: add replacement lines to the order, deduct stock,
+      // regenerate the invoice so the price difference becomes outstanding
+      // (or nets against the credit note below if cheaper overall).
+      const items = [...(order.items || [])];
+      let subtotal = 0;
+      for (const ex of entry.exchange.items || []) {
+        const prod = findProd(ex.stockItemId);
+        if (!prod) return { ok: false, message: `Replacement product not found (id ${ex.stockItemId}).` };
+        const conversion = Number(ex.conversion) || 1;
+        const qty = Number(ex.qty) || 0;
+        if (qty <= 0) return { ok: false, message: "Replacement quantities must be more than zero." };
+        const units = qty * conversion;
+        if ((Number(prod.quantity) || 0) < units) {
+          return { ok: false, message: `Not enough stock of ${ex.productName} for the exchange (need ${units}, have ${Number(prod.quantity) || 0}).` };
+        }
+        prod.quantity = round2((Number(prod.quantity) || 0) - units);
+        items.push({
+          stockItemId: ex.stockItemId,
+          productCode: prod.productCode || null,
+          productName: ex.productName || prod.name || prod.productName || "Replacement",
+          quantity: qty,
+          unit: ex.unitLabel || null,
+          unitLabel: ex.unitLabel || null,
+          conversion,
+          unitPrice: Number(ex.unitPrice) || 0,
+          lineTotal: round2((Number(ex.unitPrice) || 0) * qty),
+          exchanged: true,
+        });
+      }
+      for (const it of items) subtotal = round2(subtotal + (Number(it.lineTotal) || 0));
+      const oldSub = Number(order.subtotal) || 0;
+      const vatRate = oldSub > 0 && Number(order.vatAmount) ? (Number(order.vatAmount) / oldSub) : 0.15;
+      const vatAmount = round2(subtotal * vatRate);
+      const total = round2(subtotal + vatAmount);
+      all[idx] = { ...order, items, subtotal, vatAmount, total, updatedAt: nowIso };
+      await pushProd();
+      const invoices = readStore("sgf_invoices");
+      const existing = invoices.find((inv: any) => inv.orderId == order.id && inv.status !== "cancelled" && !inv.creditNote);
+      if (existing) {
+        try {
+          invoiceNumber = generateInvoiceForOrder(Number(order.id));
+          try { window.dispatchEvent(new CustomEvent("firebaseDataReceived", { detail: { type: "invoices", count: 1 } })); } catch {}
+        } catch (e: any) {
+          console.warn("[factoryScenarios] exchange invoice rebalance:", e?.message);
+        }
+      }
+    }
+
+    // 3) credit note for returned goods (not for same-item swaps — no money moves)
+    if (entry.exchange?.type !== "same") {
+      const creditTotal = round2((entry.items || []).reduce((s: number, r: any) => s + r.qty * (Number(r.unitPrice) || 0), 0));
+      const oldSub = Number(order.subtotal) || 0;
+      const vatRate = oldSub > 0 && Number(order.vatAmount) ? (Number(order.vatAmount) / oldSub) : 0.15;
+      const cnVat = round2(creditTotal * vatRate);
+      const invoices = readStore("sgf_invoices");
+      const nextId = invoices.reduce((m: number, i: any) => Math.max(m, Number(i.id) || 0), 0) + 1;
+      creditNoteNumber = `RC-${nowIso.slice(0, 10).replace(/-/g, "")}-${String(nextId).padStart(4, "0")}`;
+      const creditNote = {
+        id: nextId,
+        invoiceNumber: creditNoteNumber,
+        orderId: order.id,
+        customerId: order.customerId,
+        customer: order.customerName || null,
+        status: "sent",
+        issueDate: nowIso.slice(0, 10),
+        dueDate: nowIso.slice(0, 10),
+        items: (entry.items || []).map((r: any) => ({ productName: r.productName, quantity: r.qty, unitPrice: r.unitPrice, lineTotal: round2(r.qty * r.unitPrice) })),
+        subtotal: creditTotal,
+        vatAmount: cnVat,
+        total: round2(creditTotal + cnVat),
+        amountPaid: round2(creditTotal + cnVat),
+        balanceDue: 0,
+        amountOutstanding: 0,
+        creditNote: true,
+        notes: `Credit note for door return on ${order.orderNumber || order.id} (invoice ${entry.invoiceNumber}). Goods in holding area pending factory restock.`,
+        createdAt: nowIso,
+        createdBy: byUser,
+        updatedAt: nowIso,
+      };
+      invoices.unshift(creditNote);
+      writeStore("sgf_invoices", invoices);
+      try { await pushInvoice(creditNote); } catch (e: any) { console.warn("[factoryScenarios] push credit note:", e?.message); }
+      reloadFromStorage(["sgf_invoices"]);
+      try { window.dispatchEvent(new CustomEvent("firebaseDataReceived", { detail: { type: "invoices", count: 1 } })); } catch {}
+    }
+
+    // 4) mark the entry approved
+    const { all: all2, idx: idx2, order: order2 } = findOrder(orderId);
+    const updated2 = (order2.doorReturns || []).map((e: any) => e.id === pendingId
+      ? { ...e, status: "approved", reviewedAt: nowIso, reviewedBy: byUser, creditNoteNumber, invoiceNumber }
+      : e);
+    all2[idx2] = { ...order2, doorReturns: updated2, updatedAt: nowIso };
+    writeStore("sgf_orders", all2);
+    reloadFromStorage(["sgf_orders"]);
+    try { await pushOrder(all2[idx2]); } catch (e: any) { console.warn("[factoryScenarios] push:", e?.message); }
+    notifyOrdersChanged();
+    await audit("DOOR_RETURN_APPROVED", "order", orderId,
+      `Door return on ${order2.orderNumber || orderId} APPROVED by ${byUser}: ${(entry.items || []).map((r: any) => `${r.qty} ${r.productName}`).join("; ")} → holding area${creditNoteNumber ? ` · credit note ${creditNoteNumber}` : " (same-item swap — no credit note)"}${invoiceNumber ? ` · invoice ${invoiceNumber} rebalanced for the exchange` : ""}.`,
+      byUser);
+    return { ok: true, message: `Approved — goods are in the holding area${creditNoteNumber ? ` and credit note ${creditNoteNumber} was issued` : ""}${invoiceNumber ? `; invoice ${invoiceNumber} rebalanced (difference outstanding)` : ""}.` };
+  } catch (e: any) {
+    console.warn("[factoryScenarios] review door return:", e?.message);
+    return { ok: false, message: "Could not review the return — please try again." };
+  }
+}
+
 // ---------- Q7 — traceability lifecycle ----------
 
 export interface TrailEntry {
@@ -595,6 +911,10 @@ export function buildOrderTrail(order: any, invoice?: any): TrailEntry[] {
       `${order.deliveredBy || ""}${order.deliveryCheckIn?.lat ? ` · GPS ${Number(order.deliveryCheckIn.lat).toFixed(4)}, ${Number(order.deliveryCheckIn.lng).toFixed(4)}` : ""}${order.collectionMethod === "customer_collect" ? `${order.collectedByName ? ` · collected by ${order.collectedByName}` : ""}${order.collectedByVehicle ? ` (${order.collectedByVehicle})` : ""}` : ""}${order.deliveryIssue ? ` · issue: ${order.deliveryIssue}` : ""}`);
   }
   for (const r of order.returns || []) push(r.at, "Return recorded", `${r.by || ""}: ${(r.items || []).map((i: any) => `${i.qty} ${i.productName}`).join("; ")} → holding area · credit note ${r.creditNoteNumber || "—"}`);
+  for (const d of order.doorReturns || []) {
+    push(d.at, "Door return/exchange at customer", `${d.by || ""} vs ${d.invoiceNumber || "invoice"}: ${(d.items || []).map((i: any) => `${i.qty} ${i.productName}`).join("; ")}${d.exchange?.type && d.exchange.type !== "none" ? ` — EXCHANGE (${d.exchange.type === "same" ? "same-item swap" : "different item"})` : ""} · signed by customer + rep${d.status === "pending_approval" ? " — AWAITING MANAGER APPROVAL" : d.status === "approved" ? ` — approved${d.creditNoteNumber ? ` · credit note ${d.creditNoteNumber}` : ""}${d.invoiceNumber ? ` · invoice ${d.invoiceNumber} rebalanced` : ""}` : " — rejected"}`);
+    if (d.reviewedAt) push(d.reviewedAt, d.status === "approved" ? "Door return approved" : "Door return rejected", `${d.reviewedBy || ""}`);
+  }
   if (invoice) {
     push(invoice.issueDate || invoice.createdAt, `Invoice ${invoice.invoiceNumber}`, `R ${Number(invoice.total || 0).toLocaleString("en-ZA", { minimumFractionDigits: 2 })}${invoice.creditNote ? " (CREDIT NOTE)" : ""} — ${invoice.status}${invoice.status === "paid" ? ` · PAID R ${Number(invoice.amountPaid || 0).toLocaleString("en-ZA", { minimumFractionDigits: 2 })}` : Number(invoice.balanceDue) > 0 ? ` · balance R ${Number(invoice.balanceDue).toLocaleString("en-ZA", { minimumFractionDigits: 2 })}` : ""}`);
   }

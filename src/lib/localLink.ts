@@ -304,7 +304,21 @@ export async function localLinkHandler(path: string, input: any) {
       }
       case "order.update": {
         const { id: oid, data: odata } = input;
-        result = dataService.order.update({ id: oid, data: odata });
+        // EDIT-AFTER-READY RULE: when the factory already marked the order
+        // ready and the office now edits it, the new quantities were never
+        // physically picked. Send it back to picking (clearing the completion
+        // stamp) so the factory re-picks the edited lines — otherwise the
+        // order sits in Ready & Dispatch with unpicked changes forever.
+        // Only when the edit doesn't explicitly set a status (cancel and
+        // status-driven flows pass their own status and must keep it).
+        let editData = odata;
+        if (odata && odata.status == null) {
+          const existing = dataService.order.getById(oid);
+          if (existing && existing.status === "ready") {
+            editData = { ...odata, status: "picking", pickingCompletedAt: null };
+          }
+        }
+        result = dataService.order.update({ id: oid, data: editData });
         if (result) {
           await pushOrder(result);
           // Cloud-first: push stock changes — fire and forget for fast UI response

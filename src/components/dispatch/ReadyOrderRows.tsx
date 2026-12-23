@@ -1,6 +1,7 @@
 import { Camera, CheckCircle, FlaskConical, MessageCircle, Mail, X, AlertTriangle, History, Warehouse } from "lucide-react";
 import { buildOrderTrail } from "@/lib/factoryScenarios";
 import OrderProofGallery from "@/components/OrderProofGallery";
+import { openPhotoViewer } from "@/lib/photoViewer";
 
 /** On-route walkthrough + ready order rows (extracted from ReadyDispatchPanel). */
 export default function ReadyOrderRows({ readyOrders, checkedIds, onToggle, invoiceFor, getCustomer, onPhoto, photoBusyId, trailFor, onTrail, flagBusyId, onCollectFlag, notifyList, notifyIdx, onNotifyIdx, onWhatsApp, onEmail, currentStop }: any) {
@@ -68,7 +69,7 @@ export default function ReadyOrderRows({ readyOrders, checkedIds, onToggle, invo
                   <img
                     src={o.dispatchPhoto}
                     alt="Order"
-                    onClick={() => window.open(o.dispatchPhoto, "_blank")}
+                    onClick={() => openPhotoViewer(o.dispatchPhoto, "Order photo")}
                     className="rounded-md object-cover cursor-pointer"
                     style={{ width: 44, height: 44, border: "1px solid #2A2B2C" }}
                     title="Order photo — click to open full size (save / copy)"

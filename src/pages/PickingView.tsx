@@ -223,7 +223,7 @@ export default function PickingView() {
 
       {pickingOrders.map((order: any) => {
         const items = order.items || [];
-        const pickedCount = items.filter((it: any) => !it.picked).length ? items.filter((it: any) => it.picked).length : items.filter((it: any) => it.picked).length;
+        const pickedCount = items.filter((it: any) => it.picked).length;
         const allPicked = items.length > 0 && pickedCount === items.length;
         const customer = getCustomer(order);
         return (

@@ -998,478 +998,132 @@ export function registerDataServiceRefresh(refreshFn: () => void): void {
   });
 }
 
-// =============================================================================
-// DELETE HELPERS
-// =============================================================================
-
-export async function pushInvoiceDelete(id: number): Promise<void> {
-  if (!isFirebaseReady()) return;
-  try { await removeByIdField("invoices", id); } catch { /* ignore */ }
-}
-
-export async function deleteOrders(ids: any[]): Promise<void> {
-  if (!isFirebaseReady()) return;
-  for (const id of ids) {
-    if (id != null) {
+// Listen for invoice repairs and push fixed invoices back to Firebase
+// so phantom credits don't keep returning from the cloud
+if (typeof window !== "undefined") {
+  window.addEventListener("sgf:invoicesRepaired", async (e: any) => {
+    const fixedInvoices = e.detail?.invoices || [];
+    if (fixedInvoices.length === 0) return;
+    console.log(`[firebaseSync] Pushing ${fixedInvoices.length} repaired invoice(s) to Firebase`);
+    for (const inv of fixedInvoices) {
       try {
-        await removeByIdField("orders", id);
+        await pushInvoice(inv);
       } catch (err) {
-        console.error("[Firebase] deleteOrders failed for id", id, err);
+        console.error("[firebaseSync] Failed to push repaired invoice", inv.id, err);
       }
     }
-  }
-}
-
-export async function deleteReceipts(ids: any[]): Promise<void> {
-  if (!isFirebaseReady()) return;
-  for (const id of ids) {
-    if (id != null) {
-      try {
-        await removeByIdField("receipts", id);
-      } catch (err) {
-        console.error("[Firebase] deleteReceipts failed for id", id, err);
-      }
-    }
-  }
-}
-
-export async function deleteCreditNotes(ids: any[]): Promise<void> {
-  if (!isFirebaseReady()) return;
-  for (const id of ids) {
-    if (id != null) {
-      try {
-        await removeByIdField("creditNotes", id);
-      } catch (err) {
-        console.error("[Firebase] deleteCreditNotes failed for id", id, err);
-      }
-    }
-  }
-}
-
-export async function deleteInvoices(ids: any[]): Promise<void> {
-  if (!isFirebaseReady()) return;
-  for (const id of ids) {
-    if (id != null) {
-      try {
-        await removeByIdField("invoices", id);
-      } catch (err) {
-        console.error("[Firebase] deleteInvoices failed for id", id, err);
-      }
-    }
-  }
-}
-
-export async function deleteCustomers(ids: any[]): Promise<void> {
-  if (!isFirebaseReady()) return;
-  for (const id of ids) {
-    if (id != null) {
-      try {
-        await remove(ref(db, `customers/${safeFbKey(id)}`));
-      } catch (err) {
-        console.error("[Firebase] deleteCustomers failed for id", id, err);
-      }
-    }
-  }
-}
-
-export async function deleteSalesReps(ids: any[]): Promise<void> {
-  if (!isFirebaseReady()) return;
-  for (const id of ids) {
-    if (id != null) {
-      try {
-        await remove(ref(db, `salesReps/${safeFbKey(id)}`));
-      } catch (err) {
-        console.error("[Firebase] deleteSalesReps failed for id", id, err);
-      }
-    }
-  }
-}
-
-export async function deleteCorporateCustomers(ids: any[]): Promise<void> {
-  if (!isFirebaseReady()) return;
-  for (const id of ids) {
-    if (id != null) {
-      try {
-        await remove(ref(db, `corporateCustomers/${safeFbKey(id)}`));
-      } catch (err) {
-        console.error("[Firebase] deleteCorporateCustomers failed for id", id, err);
-      }
-    }
-  }
-}
-
-export async function deletePurchaseOrders(ids: any[]): Promise<void> {
-  if (!isFirebaseReady()) return;
-  for (const id of ids) {
-    if (id != null) {
-      try {
-        await remove(ref(db, `purchaseOrders/${safeFbKey(id)}`));
-      } catch (err) {
-        console.error("[Firebase] deletePurchaseOrders failed for id", id, err);
-      }
-    }
-  }
-}
-
-export async function deleteBarrels(ids: any[]): Promise<void> {
-  if (!isFirebaseReady()) return;
-  for (const id of ids) {
-    if (id != null) {
-      try {
-        await remove(ref(db, `barrels/${safeFbKey(id)}`));
-      } catch (err) {
-        console.error("[Firebase] deleteBarrels failed for id", id, err);
-      }
-    }
-  }
-}
-
-export async function deleteCOCs(ids: any[]): Promise<void> {
-  if (!isFirebaseReady()) return;
-  for (const id of ids) {
-    if (id != null) {
-      try {
-        await remove(ref(db, `certificatesOfCompliance/${safeFbKey(id)}`));
-      } catch (err) {
-        console.error("[Firebase] deleteCOCs failed for id", id, err);
-      }
-    }
-  }
-}
-
-export async function deletePackingListLines(ids: any[]): Promise<void> {
-  if (!isFirebaseReady()) return;
-  for (const id of ids) {
-    if (id != null) {
-      try {
-        await remove(ref(db, `packingListLines/${safeFbKey(id)}`));
-      } catch (err) {
-        console.error("[Firebase] deletePackingListLines failed for id", id, err);
-      }
-    }
-  }
-}
-
-export async function deleteUsers(ids: any[]): Promise<void> {
-  if (!isFirebaseReady()) return;
-  for (const id of ids) {
-    if (id != null) {
-      try {
-        await remove(ref(db, `users/${safeFbKey(id)}`));
-      } catch (err) {
-        console.error("[Firebase] deleteUsers failed for id", id, err);
-      }
-    }
-  }
-}
-
-export async function deleteAppointments(ids: any[]): Promise<void> {
-  if (!isFirebaseReady()) return;
-  for (const id of ids) {
-    if (id != null) {
-      try {
-        await remove(ref(db, `appointments/${safeFbKey(id)}`));
-      } catch (err) {
-        console.error("[Firebase] deleteAppointments failed for id", id, err);
-      }
-    }
-  }
-}
-
-export async function deleteCheckins(ids: any[]): Promise<void> {
-  if (!isFirebaseReady()) return;
-  for (const id of ids) {
-    if (id != null) {
-      try {
-        await remove(ref(db, `checkins/${safeFbKey(id)}`));
-      } catch (err) {
-        console.error("[Firebase] deleteCheckins failed for id", id, err);
-      }
-    }
-  }
-}
-
-export async function deleteSpecialPrices(ids: any[]): Promise<void> {
-  if (!isFirebaseReady()) return;
-  for (const id of ids) {
-    if (id != null) {
-      try {
-        await remove(ref(db, `specialPrices/${safeFbKey(id)}`));
-      } catch (err) {
-        console.error("[Firebase] deleteSpecialPrices failed for id", id, err);
-      }
-    }
-  }
-}
-
-export async function deleteFollowUps(ids: any[]): Promise<void> {
-  if (!isFirebaseReady()) return;
-  for (const id of ids) {
-    if (id != null) {
-      try {
-        await remove(ref(db, `followUps/${safeFbKey(id)}`));
-      } catch (err) {
-        console.error("[Firebase] deleteFollowUps failed for id", id, err);
-      }
-    }
-  }
-}
-
-export async function deleteFollowUpActions(ids: any[]): Promise<void> {
-  if (!isFirebaseReady()) return;
-  for (const id of ids) {
-    if (id != null) {
-      try {
-        await remove(ref(db, `followUpActions/${safeFbKey(id)}`));
-      } catch (err) {
-        console.error("[Firebase] deleteFollowUpActions failed for id", id, err);
-      }
-    }
-  }
-}
-
-export async function deleteCollectionNotes(ids: any[]): Promise<void> {
-  if (!isFirebaseReady()) return;
-  for (const id of ids) {
-    if (id != null) {
-      try {
-        await remove(ref(db, `collectionNotes/${safeFbKey(id)}`));
-      } catch (err) {
-        console.error("[Firebase] deleteCollectionNotes failed for id", id, err);
-      }
-    }
-  }
-}
-
-export async function deleteCollectionPromises(ids: any[]): Promise<void> {
-  if (!isFirebaseReady()) return;
-  for (const id of ids) {
-    if (id != null) {
-      try {
-        await remove(ref(db, `collectionPromises/${safeFbKey(id)}`));
-      } catch (err) {
-        console.error("[Firebase] deleteCollectionPromises failed for id", id, err);
-      }
-    }
-  }
-}
-
-export async function deleteAccountHolds(ids: any[]): Promise<void> {
-  if (!isFirebaseReady()) return;
-  for (const id of ids) {
-    if (id != null) {
-      try {
-        await remove(ref(db, `accountHolds/${safeFbKey(id)}`));
-      } catch (err) {
-        console.error("[Firebase] deleteAccountHolds failed for id", id, err);
-      }
-    }
-  }
-}
-
-export async function deleteAuditLogs(ids: any[]): Promise<void> {
-  if (!isFirebaseReady()) return;
-  for (const id of ids) {
-    if (id != null) {
-      try {
-        await remove(ref(db, `auditLog/${safeFbKey(id)}`));
-      } catch (err) {
-        console.error("[Firebase] deleteAuditLogs failed for id", id, err);
-      }
-    }
-  }
-}
-
-export async function deleteSystemLogs(ids: any[]): Promise<void> {
-  if (!isFirebaseReady()) return;
-  for (const id of ids) {
-    if (id != null) {
-      try {
-        await remove(ref(db, `systemLogs/${safeFbKey(id)}`));
-      } catch (err) {
-        console.error("[Firebase] deleteSystemLogs failed for id", id, err);
-      }
-    }
-  }
+  });
 }
 
 // =============================================================================
-// BULK SYNC OPERATIONS (used by admin pages)
+// BULK SYNC OPERATIONS (used by SettingsPage)
 // =============================================================================
 
-export async function syncAllDataToFirebase(): Promise<{ success: boolean; error?: string }> {
-  if (!isFirebaseReady()) return { success: false, error: "Firebase not ready" };
+export async function pushCustomers(customers: any[]): Promise<void> {
+  for (const c of customers) await pushCustomer(c);
+}
+
+export async function syncAllLocalData(data?: { orders?: any[]; checkins?: any[]; appointments?: any[]; invoices?: any[] }): Promise<{ orders: number; invoices: number }> {
+  const result = { orders: 0, invoices: 0 };
+  if (data?.orders) { for (const o of data.orders) { await pushOrder(o); result.orders++; } }
+  if (data?.invoices) { for (const i of data.invoices) { await pushInvoice(i); result.invoices++; } }
+  if (data?.checkins) { for (const c of data.checkins) await pushCheckin(c); }
+  if (data?.appointments) { for (const a of data.appointments) await pushAppointment(a); }
+  return result;
+}
+
+export async function forcePushAllLocalData(onProgress?: (done: number, total: number, type: string) => void): Promise<Record<string, number>> {
+  const result: Record<string, number> = {};
+  const types = ["orders", "invoices", "customers", "products", "appointments", "checkins", "followUps", "receipts", "creditNotes", "collectionNotes", "collectionPromises", "accountHolds", "specialPrices", "corporateCustomers", "purchaseOrders", "barrels", "certificatesOfCompliance", "packingListLines", "followUpActions", "users"];
+  let done = 0;
+  const allItems: { type: string; items: any[] }[] = [];
+  for (const type of types) {
+    try {
+      const raw = getStorageItem(`sgf_${type}`);
+      const items = raw ? JSON.parse(raw) : [];
+      if (Array.isArray(items) && items.length > 0) allItems.push({ type, items });
+    } catch { /* ignore */ }
+  }
+  const total = allItems.reduce((sum, t) => sum + t.items.length, 0);
+  for (const { type, items } of allItems) {
+    result[type] = 0;
+    for (const item of items) {
+      try {
+        switch (type) {
+          case "orders": await pushOrder(item); break;
+          case "invoices": await pushInvoice(item); break;
+          case "customers": await pushCustomer(item); break;
+          case "products": await pushStock(item); break;
+          case "appointments": await pushAppointment(item); break;
+          case "checkins": await pushCheckin(item); break;
+          case "followUps": await pushFollowUp(item); break;
+          case "receipts": await pushOneReceipt(item); break;
+          case "creditNotes": await pushCreditNote(item); break;
+          case "collectionNotes": await pushCollectionNote(item); break;
+          case "collectionPromises": await pushCollectionPromise(item); break;
+          case "accountHolds": break; // no individual push
+          case "specialPrices": await pushSpecialPrice(item); break;
+          case "corporateCustomers": await pushCorporateCustomer(item); break;
+          case "purchaseOrders": await pushPurchaseOrder(item); break;
+          case "barrels": await pushBarrel(item); break;
+          case "certificatesOfCompliance": await pushCOC(item); break;
+          case "packingListLines": await pushPackingList(item); break;
+          case "followUpActions": await pushFollowUpAction(item); break;
+          case "users": await pushUser(item); break;
+        }
+        result[type]++;
+      } catch { /* ignore */ }
+      done++;
+      if (onProgress) onProgress(done, total, type);
+    }
+  }
+  return result;
+}
+
+export async function forcePullAllFromCloud(): Promise<{ orders: number; invoices: number; customers: number; stock: number; errors: string[] }> {
+  const result = await pullFromCloud();
+  return {
+    orders: result.orders || 0,
+    invoices: result.invoices || 0,
+    customers: result.customers || 0,
+    stock: result.stock || 0,
+    errors: [],
+  };
+}
+
+export async function diagnoseSync(): Promise<{ localStorage: Record<string, number>; firebase: Record<string, number>; ghosts: Record<string, number>; drafts: Record<string, number>; duplicates: Record<string, number>; idMismatches: Record<string, number> }> {
+  const localStorage: Record<string, number> = {};
+  const firebase: Record<string, number> = {};
+  const ghosts: Record<string, number> = {};
+  const drafts: Record<string, number> = {};
+  const duplicates: Record<string, number> = {};
+  const idMismatches: Record<string, number> = {};
+  const keys = ["sgf_orders", "sgf_invoices", "sgf_customers", "sgf_products", "sgf_appointments", "sgf_checkins"];
+  for (const key of keys) {
+    try {
+      const raw = getStorageItem(key);
+      const items = raw ? JSON.parse(raw) : [];
+      localStorage[key] = Array.isArray(items) ? items.length : 0;
+    } catch { localStorage[key] = 0; }
+  }
+  return { localStorage, firebase, ghosts, drafts, duplicates, idMismatches };
+}
+
+export async function forceResetAndSync(): Promise<{ success: boolean; cleared: string[]; pulled: Record<string, number> }> {
+  const cleared: string[] = [];
+  const keys = Object.keys(localStorage).filter(k => k.startsWith("sgf_") && k !== "sgf_firebaseConfig");
+  for (const key of keys) { localStorage.removeItem(key); cleared.push(key); }
+  const pulled = await pullFromCloud();
+  return { success: true, cleared, pulled };
+}
+
+export async function clearCloudData(): Promise<boolean> {
+  if (!isFirebaseReady()) return false;
+  const paths = ["orders", "invoices", "customers", "products", "appointments", "checkins", "followUps", "receipts", "creditNotes", "collectionNotes", "collectionPromises", "accountHolds", "specialPrices", "corporateCustomers", "purchaseOrders", "barrels", "certificatesOfCompliance", "packingListLines", "followUpActions", "users"];
   try {
-    // Push all local data to Firebase
-    const data = {
-      customers: JSON.parse(localStorage.getItem("sgf_customers") || "[]"),
-      products: JSON.parse(localStorage.getItem("sgf_products") || "[]"),
-      orders: JSON.parse(localStorage.getItem("sgf_orders") || "[]"),
-      invoices: JSON.parse(localStorage.getItem("sgf_invoices") || "[]"),
-      appointments: JSON.parse(localStorage.getItem("sgf_appointments") || "[]"),
-      checkins: JSON.parse(localStorage.getItem("sgf_checkins") || "[]"),
-      specialPrices: JSON.parse(localStorage.getItem("sgf_specialPrices") || "[]"),
-      auditLog: JSON.parse(localStorage.getItem("sgf_auditLog") || "[]"),
-      followUps: JSON.parse(localStorage.getItem("sgf_followUps") || "[]"),
-      followUpActions: JSON.parse(localStorage.getItem("sgf_followUpActions") || "[]"),
-      collectionNotes: JSON.parse(localStorage.getItem("sgf_collectionNotes") || "[]"),
-      collectionPromises: JSON.parse(localStorage.getItem("sgf_collectionPromises") || "[]"),
-      accountHolds: JSON.parse(localStorage.getItem("sgf_accountHolds") || "[]"),
-      receipts: JSON.parse(localStorage.getItem("sgf_receipts") || "[]"),
-      creditNotes: JSON.parse(localStorage.getItem("sgf_creditNotes") || "[]"),
-      users: JSON.parse(localStorage.getItem("sgf_users") || "[]"),
-      salesReps: JSON.parse(localStorage.getItem("sgf_salesReps") || "[]"),
-      corporateCustomers: JSON.parse(localStorage.getItem("sgf_corporateCustomers") || "[]"),
-      purchaseOrders: JSON.parse(localStorage.getItem("sgf_purchaseOrders") || "[]"),
-      barrels: JSON.parse(localStorage.getItem("sgf_barrels") || "[]"),
-      certificatesOfCompliance: JSON.parse(localStorage.getItem("sgf_certificatesOfCompliance") || "[]"),
-      packingListLines: JSON.parse(localStorage.getItem("sgf_packingListLines") || "[]"),
-    };
-
-    await set(ref(db, "customers"), cleanForFirebase(data.customers));
-    await set(ref(db, "products"), cleanForFirebase(data.products));
-    await set(ref(db, "orders"), cleanForFirebase(data.orders));
-    await set(ref(db, "invoices"), cleanForFirebase(data.invoices));
-    await set(ref(db, "appointments"), cleanForFirebase(data.appointments));
-    await set(ref(db, "checkins"), cleanForFirebase(data.checkins));
-    await set(ref(db, "specialPrices"), cleanForFirebase(data.specialPrices));
-    await set(ref(db, "auditLog"), cleanForFirebase(data.auditLog));
-    await set(ref(db, "followUps"), cleanForFirebase(data.followUps));
-    await set(ref(db, "followUpActions"), cleanForFirebase(data.followUpActions));
-    await set(ref(db, "collectionNotes"), cleanForFirebase(data.collectionNotes));
-    await set(ref(db, "collectionPromises"), cleanForFirebase(data.collectionPromises));
-    await set(ref(db, "accountHolds"), cleanForFirebase(data.accountHolds));
-    await set(ref(db, "receipts"), cleanForFirebase(data.receipts));
-    await set(ref(db, "creditNotes"), cleanForFirebase(data.creditNotes));
-    await set(ref(db, "users"), cleanForFirebase(data.users));
-    await set(ref(db, "salesReps"), cleanForFirebase(data.salesReps));
-    await set(ref(db, "corporateCustomers"), cleanForFirebase(data.corporateCustomers));
-    await set(ref(db, "purchaseOrders"), cleanForFirebase(data.purchaseOrders));
-    await set(ref(db, "barrels"), cleanForFirebase(data.barrels));
-    await set(ref(db, "certificatesOfCompliance"), cleanForFirebase(data.certificatesOfCompliance));
-    await set(ref(db, "packingListLines"), cleanForFirebase(data.packingListLines));
-
-    return { success: true };
-  } catch (e: any) {
-    return { success: false, error: e.message };
-  }
-}
-
-export async function clearAllFirebaseData(): Promise<{ success: boolean; error?: string }> {
-  if (!isFirebaseReady()) return { success: false, error: "Firebase not ready" };
-  try {
-    await set(ref(db, "customers"), null);
-    await set(ref(db, "products"), null);
-    await set(ref(db, "orders"), null);
-    await set(ref(db, "invoices"), null);
-    await set(ref(db, "appointments"), null);
-    await set(ref(db, "checkins"), null);
-    await set(ref(db, "specialPrices"), null);
-    await set(ref(db, "auditLog"), null);
-    await set(ref(db, "followUps"), null);
-    await set(ref(db, "followUpActions"), null);
-    await set(ref(db, "collectionNotes"), null);
-    await set(ref(db, "collectionPromises"), null);
-    await set(ref(db, "accountHolds"), null);
-    await set(ref(db, "receipts"), null);
-    await set(ref(db, "creditNotes"), null);
-    await set(ref(db, "users"), null);
-    await set(ref(db, "salesReps"), null);
-    await set(ref(db, "corporateCustomers"), null);
-    await set(ref(db, "purchaseOrders"), null);
-    await set(ref(db, "barrels"), null);
-    await set(ref(db, "certificatesOfCompliance"), null);
-    await set(ref(db, "packingListLines"), null);
-    return { success: true };
-  } catch (e: any) {
-    return { success: false, error: e.message };
-  }
-}
-
-// =============================================================================
-// CLOUD DATA MANAGEMENT
-// =============================================================================
-
-export interface CloudDataStats {
-  customers: number;
-  products: number;
-  orders: number;
-  invoices: number;
-  appointments: number;
-  checkins: number;
-  specialPrices: number;
-  auditLog: number;
-  followUps: number;
-  followUpActions: number;
-  collectionNotes: number;
-  collectionPromises: number;
-  accountHolds: number;
-  receipts: number;
-  creditNotes: number;
-  users: number;
-  salesReps: number;
-  corporateCustomers: number;
-  purchaseOrders: number;
-  barrels: number;
-  certificatesOfCompliance: number;
-  packingListLines: number;
-  systemLogs: number;
-}
-
-/** Fetch counts of all collections in Firebase */
-export async function getCloudDataStats(): Promise<CloudDataStats | null> {
-  if (!isFirebaseReady()) return null;
-  try {
-    const paths = [
-      "customers", "products", "orders", "invoices", "appointments", "checkins",
-      "specialPrices", "auditLog", "followUps", "followUpActions",
-      "collectionNotes", "collectionPromises", "accountHolds", "receipts",
-      "creditNotes", "users", "salesReps", "corporateCustomers", "purchaseOrders",
-      "barrels", "certificatesOfCompliance", "packingListLines", "systemLogs"
-    ];
-    const stats: any = {};
-    for (const path of paths) {
-      const snap = await get(ref(db, path));
-      stats[path] = snap.exists() ? Object.keys(snap.val()).length : 0;
-    }
-    return stats as CloudDataStats;
-  } catch (e: any) {
-    console.error("[Firebase] getCloudDataStats failed:", e);
-    return null;
-  }
-}
-
-/** Clear ALL cloud data (dangerous!) */
-export async function clearCloudData(): Promise<{ success: boolean; error?: string }> {
-  if (!isFirebaseReady()) return { success: false, error: "Firebase not ready" };
-  try {
-    await set(ref(db, "customers"), null);
-    await set(ref(db, "products"), null);
-    await set(ref(db, "orders"), null);
-    await set(ref(db, "invoices"), null);
-    await set(ref(db, "appointments"), null);
-    await set(ref(db, "checkins"), null);
-    await set(ref(db, "specialPrices"), null);
-    await set(ref(db, "auditLog"), null);
-    await set(ref(db, "followUps"), null);
-    await set(ref(db, "followUpActions"), null);
-    await set(ref(db, "collectionNotes"), null);
-    await set(ref(db, "collectionPromises"), null);
-    await set(ref(db, "accountHolds"), null);
-    await set(ref(db, "receipts"), null);
-    await set(ref(db, "creditNotes"), null);
-    await set(ref(db, "users"), null);
-    await set(ref(db, "salesReps"), null);
-    await set(ref(db, "corporateCustomers"), null);
-    await set(ref(db, "purchaseOrders"), null);
-    await set(ref(db, "barrels"), null);
-    await set(ref(db, "certificatesOfCompliance"), null);
-    await set(ref(db, "packingListLines"), null);
-    await set(ref(db, "systemLogs"), null);
-    return { success: true };
-  } catch (e: any) {
-    return { success: false, error: e.message };
-  }
+    for (const p of paths) { await remove(ref(db, p)); }
+    return true;
+  } catch { return false; }
 }
 
 // =============================================================================

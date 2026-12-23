@@ -5,7 +5,7 @@ import { reloadFromStorage } from "@/lib/dataService";
 import { pushOrder } from "@/lib/firebaseSync";
 import {
   FlaskConical, Camera, CheckCircle, PenLine, X, MapPin,
-  LocateFixed, Package, UserCheck, AlertTriangle,
+  LocateFixed, Package, UserCheck, AlertTriangle, Store, Handshake,
 } from "lucide-react";
 
 /**
@@ -169,6 +169,20 @@ export default function SampleTrackingView() {
     .filter((o: any) => o.orderType === "sample" && (o.status === "sample_delivered" || o.sampleCollectedAt))
     .sort((a: any, b: any) => new Date(b.sampleCollectedAt || b.updatedAt).getTime() - new Date(a.sampleCollectedAt || a.updatedAt).getTime())
     .slice(0, 20);
+  // CUSTOMER COLLECTIONS — regular orders (not samples, not quotes) the
+  // customer will collect at the factory themselves.
+  // Ready orders can still be flagged; flagged ones show with the full
+  // signature/photo collection flow. Collected ones show in the trail.
+  const custReady = all
+    .filter((o: any) => o.orderType !== "sample" && o.orderType !== "quote" && o.status === "ready" && o.collectionMethod !== "customer_collect")
+    .sort((a: any, b: any) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+  const custFlagReady = all
+    .filter((o: any) => o.orderType !== "sample" && o.orderType !== "quote" && o.status === "ready" && o.collectionMethod === "customer_collect")
+    .sort((a: any, b: any) => new Date(a.collectionFlaggedAt || a.updatedAt).getTime() - new Date(b.collectionFlaggedAt || b.updatedAt).getTime());
+  const recentCollections = all
+    .filter((o: any) => o.collectionMethod === "customer_collect" && o.customerCollectionAt)
+    .sort((a: any, b: any) => new Date(b.customerCollectionAt).getTime() - new Date(a.customerCollectionAt).getTime())
+    .slice(0, 20);
 
   function getCustomer(order: any) {
     return (customers || []).find((c: any) => c.id == order.customerId);
@@ -276,6 +290,97 @@ export default function SampleTrackingView() {
     return (order.items || [])
       .map((it: any) => `${it.quantity}${it.unitLabel ? ` ${it.unitLabel}` : ""} × ${it.productName || "?"}`)
       .join(", ");
+  }
+
+  // =====================================================================
+  // CUSTOMER COLLECTIONS — orders the customer collects at the factory.
+  // The office flags an order "Customer collects" once it is Ready. It then
+  // appears here (never on the driver trip sheet): the customer signs, an
+  // optional photo is taken, and the order is marked delivered with the
+  // collection details recorded on the order.
+  // =====================================================================
+  const [collectReadyId, setCollectReadyId] = useState<any | null>(null);
+  const [markingId, setMarkingId] = useState<any | null>(null);
+  const custRef = useRef<HTMLInputElement>(null);
+  const [custSig, setCustSig] = useState<string | null>(null);
+  const [custPhoto, setCustPhoto] = useState<string | null>(null);
+  const [custPhotoBusy, setCustPhotoBusy] = useState(false);
+  const [custBusy, setCustBusy] = useState(false);
+  const [custName, setCustName] = useState("");
+  const [custVehicle, setCustVehicle] = useState("");
+  const [custNote, setCustNote] = useState("");
+
+  function resetCustCollect() {
+    setCollectReadyId(null); setCustSig(null); setCustPhoto(null); setCustName(""); setCustVehicle(""); setCustNote("");
+  }
+
+  async function handleCustPhoto(file?: File | null) {
+    if (!file) return;
+    setCustPhotoBusy(true);
+    try { setCustPhoto(await compressImage(file)); } catch { setCustPhoto(null); }
+    finally { setCustPhotoBusy(false); if (custRef.current) custRef.current.value = ""; }
+  }
+
+  async function confirmCustomerCollection(order: any) {
+    if (!custSig) { alert("Please ask the customer to sign for the order first."); return; }
+    if (!confirm(`Confirm ${order.orderNumber} was collected by the customer? The order will be marked delivered.`)) return;
+    setCustBusy(true);
+    try {
+      const raw = localStorage.getItem("sgf_orders");
+      const allOrders: any[] = raw ? JSON.parse(raw) : [];
+      const idx = allOrders.findIndex((o: any) => o.id == order.id);
+      if (idx < 0) { alert("Order not found — try again in a moment."); return; }
+      const nowIso = new Date().toISOString();
+      allOrders[idx] = {
+        ...allOrders[idx],
+        status: "delivered",
+        deliveredAt: nowIso,
+        deliveredBy: user?.name || "",
+        collectionMethod: "customer_collect",
+        collectedByName: custName.trim(),
+        collectedByVehicle: custVehicle.trim(),
+        collectionNote: custNote.trim(),
+        customerCollectionSignature: custSig,
+        customerCollectionPhoto: custPhoto,
+        customerCollectionAt: nowIso,
+        updatedAt: nowIso,
+      };
+      localStorage.setItem("sgf_orders", JSON.stringify(allOrders));
+      reloadFromStorage(["sgf_orders"]);
+      try { await pushOrder(allOrders[idx]); } catch (e: any) { console.warn("[Collections] Firebase push:", e?.message); }
+      try { window.dispatchEvent(new CustomEvent("firebaseDataReceived", { detail: { type: "orders", count: 1 } })); } catch {}
+      try { await utils.order.list.invalidate(); await utils.order.getStats.invalidate(); } catch {}
+      resetCustCollect();
+      alert("Collection recorded — the order is now marked delivered.");
+    } finally {
+      setCustBusy(false);
+    }
+  }
+
+  async function markForCustomerCollection(order: any) {
+    if (markingId) return;
+    if (!confirm(`Mark ${order.orderNumber} for customer collection? It will appear under "Customer collections" here and stay off the driver's trip sheet.`)) return;
+    setMarkingId(order.id);
+    try {
+      const raw = localStorage.getItem("sgf_orders");
+      const allOrders: any[] = raw ? JSON.parse(raw) : [];
+      const idx = allOrders.findIndex((o: any) => o.id == order.id);
+      if (idx < 0) { alert("Order not found — try again in a moment."); return; }
+      allOrders[idx] = {
+        ...allOrders[idx],
+        collectionMethod: "customer_collect",
+        collectionFlaggedAt: new Date().toISOString(),
+        collectionFlaggedBy: user?.name || "",
+        updatedAt: new Date().toISOString(),
+      };
+      localStorage.setItem("sgf_orders", JSON.stringify(allOrders));
+      reloadFromStorage(["sgf_orders"]);
+      try { await pushOrder(allOrders[idx]); } catch (e: any) { console.warn("[Collections] Firebase push:", e?.message); }
+      try { window.dispatchEvent(new CustomEvent("firebaseDataReceived", { detail: { type: "orders", count: 1 } })); } catch {}
+      try { await utils.order.list.invalidate(); } catch {}
+    } finally {
+      setMarkingId(null);
+    }
   }
 
   return (
@@ -389,7 +494,175 @@ export default function SampleTrackingView() {
         })}
       </div>
 
-      {/* SECTION 2 — with the rep, optional customer check-in */}
+      {/* SECTION 2 — customer collections */}
+      <div className="card-surface overflow-hidden">
+        <div className="p-4" style={{ borderBottom: "1px solid #18191A" }}>
+          <div className="font-body font-semibold text-white text-sm flex items-center gap-2">
+            <Store className="w-4 h-4" style={{ color: "#D4A843" }} /> Customer collections — they collect at the factory ({custReady.length + custFlagReady.length})
+          </div>
+          <div className="text-[10px] font-body mt-1 text-[#8A8B8C]">
+            Orders the customer will collect themselves — never on the driver's trip sheet. Flag a Ready order below, then when the customer arrives they sign, you can take a photo, and the order is delivered.
+          </div>
+        </div>
+
+        {custReady.length === 0 && custFlagReady.length === 0 && (
+          <div className="p-8 text-center">
+            <Store className="w-8 h-8 mx-auto mb-2" style={{ color: "#4ADE80" }} />
+            <div className="text-[#8A8B8C] font-body text-sm">No customer collections right now.</div>
+          </div>
+        )}
+
+        {custFlagReady.map((order: any) => {
+          const customer = getCustomer(order);
+          const isActive = collectReadyId === order.id;
+          const busyThis = custBusy && isActive;
+          return (
+            <div key={order.id} className="px-4 py-3" style={{ borderBottom: "1px solid #18191A", borderLeft: "3px solid #D4A843", backgroundColor: "rgba(212,168,67,0.03)" }}>
+              <div className="flex items-start justify-between gap-3 flex-wrap">
+                <div className="min-w-0">
+                  <div className="font-mono-data text-sm" style={{ color: "#D4A843" }}>{order.orderNumber}</div>
+                  <div className="font-body font-semibold text-white">{customer?.name || order.customerName || "N/A"}</div>
+                  <div className="text-xs text-[#8A8B8C] font-body mt-0.5">{itemsSummary(order)}</div>
+                  {order.collectionFlaggedAt && (
+                    <div className="text-[10px] text-[#8A8B8C] font-body mt-0.5">flagged {new Date(order.collectionFlaggedAt).toLocaleString("en-ZA", { dateStyle: "short", timeStyle: "short" })} by {order.collectionFlaggedBy || "—"}</div>
+                  )}
+                </div>
+                {!isActive ? (
+                  <button type="button" onClick={() => { resetCustCollect(); setCollectReadyId(order.id); }} className="btn-primary text-xs flex-shrink-0">
+                    <Handshake className="w-3 h-3" /> Customer Collecting
+                  </button>
+                ) : (
+                  <button type="button" onClick={resetCustCollect} className="btn-secondary text-xs flex-shrink-0"><X className="w-3 h-3" /> Close</button>
+                )}
+              </div>
+
+              {isActive && (
+                <div className="mt-4 space-y-4 p-3 rounded-lg" style={{ backgroundColor: "#0A0A0B", border: "1px solid #222324" }}>
+                  <div className="text-xs font-body" style={{ color: "#D4A843" }}>
+                    The customer is collecting in person. Ask them to <strong>sign below</strong>, optionally take a photo, then confirm — the order is marked delivered and the collection is recorded.
+                  </div>
+                  <div className="grid gap-3 md:grid-cols-2">
+                    <div>
+                      <label className="label-text block mb-1.5">Collected by (name, optional)</label>
+                      <input value={custName} onChange={(e) => setCustName(e.target.value)} className="input-field" placeholder="e.g. Sipho from Roots" />
+                    </div>
+                    <div>
+                      <label className="label-text block mb-1.5">Vehicle reg (optional)</label>
+                      <input value={custVehicle} onChange={(e) => setCustVehicle(e.target.value)} className="input-field" placeholder="e.g. JHB 123 GP" />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="label-text block mb-1.5 flex items-center gap-1"><PenLine className="w-3 h-3" /> Customer Signature *</label>
+                    <SignaturePad onChange={setCustSig} label="Customer signs here (collection at factory)" />
+                  </div>
+                  <div>
+                    <label className="label-text block mb-1.5 flex items-center gap-1"><Camera className="w-3 h-3" /> Photo at collection (optional)</label>
+                    <div className="flex items-center gap-3 flex-wrap">
+                      {custPhoto ? (
+                        <div className="relative">
+                          <img src={custPhoto} alt="Collection" className="rounded-md object-cover" style={{ width: 96, height: 96, border: "1px solid #2A2B2C" }} />
+                          <button
+                            type="button"
+                            onClick={() => setCustPhoto(null)}
+                            className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full flex items-center justify-center cursor-pointer"
+                            style={{ backgroundColor: "#EF4444", color: "#fff" }}
+                            title="Retake"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={custPhotoBusy}
+                          onClick={() => custRef.current?.click()}
+                          className="rounded-md flex flex-col items-center justify-center cursor-pointer"
+                          style={{ width: 96, height: 96, border: "2px dashed #2A2B2C", color: "#8A8B8C", opacity: custPhotoBusy ? 0.5 : 1 }}
+                        >
+                          <Camera className="w-5 h-5" />
+                          <span className="text-[10px] mt-1">{custPhotoBusy ? "..." : "Take photo"}</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div>
+                    <label className="label-text block mb-1.5">Note (optional)</label>
+                    <textarea value={custNote} onChange={(e) => setCustNote(e.target.value)} className="input-field" rows={2} placeholder="e.g. Paid cash on collection / partial return..." />
+                  </div>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      disabled={busyThis || !custSig}
+                      onClick={() => confirmCustomerCollection(order)}
+                      className="btn-primary flex-1 justify-center"
+                      style={(!custSig || busyThis) ? { opacity: 0.5, cursor: "not-allowed" } : {}}
+                    >
+                      <CheckCircle className="w-4 h-4" />
+                      {busyThis ? "Saving..." : "Confirm Collection — Order Delivered"}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        })}
+
+        {custReady.map((order: any) => {
+          const customer = getCustomer(order);
+          const busyThis = markingId === order.id;
+          return (
+            <div key={order.id} className="flex items-center justify-between gap-3 px-4 py-3 flex-wrap" style={{ borderBottom: "1px solid #18191A" }}>
+              <div className="min-w-0">
+                <div className="font-mono-data text-xs" style={{ color: "#D4A843" }}>{order.orderNumber}</div>
+                <div className="text-[#E8E8E9] font-body text-xs mt-0.5">{customer?.name || order.customerName || "N/A"}</div>
+                <div className="text-[10px] text-[#8A8B8C] font-body mt-0.5">{itemsSummary(order)}</div>
+              </div>
+              <button
+                type="button"
+                disabled={busyThis}
+                onClick={() => markForCustomerCollection(order)}
+                className="btn-secondary text-xs flex-shrink-0"
+                style={{ borderColor: "rgba(212,168,67,0.35)", color: "#D4A843", opacity: busyThis ? 0.6 : 1 }}
+              >
+                <Store className="w-3 h-3" />
+                {busyThis ? "..." : "Customer collects"}
+              </button>
+            </div>
+          );
+        })}
+      </div>
+
+      {/* SECTION 3 — recent collections trail */}
+      {recentCollections.length > 0 && (
+        <div className="card-surface overflow-hidden">
+          <div className="p-4" style={{ borderBottom: "1px solid #18191A" }}>
+            <div className="font-body font-semibold text-white text-sm flex items-center gap-2">
+              <Store className="w-4 h-4" style={{ color: "#4ADE80" }} /> Recent collections at factory
+            </div>
+          </div>
+          {recentCollections.map((order: any) => {
+            const customer = getCustomer(order);
+            return (
+              <div key={order.id} className="flex items-start justify-between gap-3 px-4 py-2.5 flex-wrap" style={{ borderBottom: "1px solid #18191A" }}>
+                <div className="min-w-0">
+                  <span className="font-mono-data text-xs" style={{ color: "#D4A843" }}>{order.orderNumber}</span>
+                  <span className="text-[#8A8B8C] font-body text-xs ml-2">{customer?.name || order.customerName || "N/A"}</span>
+                  {(order.collectedByName || order.collectedByVehicle) && (
+                    <div className="text-[10px] text-[#8A8B8C] font-body mt-0.5">
+                      {[order.collectedByName, order.collectedByVehicle].filter(Boolean).join(" · ")}
+                    </div>
+                  )}
+                </div>
+                <span className="text-[10px] text-[#8A8B8C] font-body flex-shrink-0 ml-2 text-right">
+                  collected {order.customerCollectionAt ? new Date(order.customerCollectionAt).toLocaleString("en-ZA", { dateStyle: "short", timeStyle: "short" }) : "—"}
+                  <br />by {user?.name || "—"}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
       {withRep.length > 0 && (
         <div className="card-surface overflow-hidden">
           <div className="p-4" style={{ borderBottom: "1px solid #18191A" }}>
@@ -487,6 +760,7 @@ export default function SampleTrackingView() {
       )}
 
       <input ref={fileRef} type="file" accept="image/*" capture="environment" className="hidden" onChange={(e) => handlePhoto(e.target.files?.[0])} />
+      <input ref={custRef} type="file" accept="image/*" capture="environment" className="hidden" onChange={(e) => handleCustPhoto(e.target.files?.[0])} />
     </div>
   );
 }

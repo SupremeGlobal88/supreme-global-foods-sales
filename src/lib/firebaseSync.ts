@@ -288,8 +288,27 @@ export async function flushPendingPushes(): Promise<void> {
 export async function pushOrder(order: any): Promise<boolean> {
   if (!isFirebaseReady()) { addToPendingQueue("order", order); return false; }
   try {
-    await set(ref(db, `orders/${safeFbKey(order.id)}`), { ...order, _syncedAt: Date.now() });
-
+    const r = ref(db, `orders/${safeFbKey(order.id)}`);
+    // v2.13.7 — stale-write guard. A device replaying its stored copy of an
+    // order (sync-all, pending-queue flush, force push) can hold a version
+    // OLDER than what's in the cloud — e.g. an order that just received a
+    // dispatch photo from another device. Writing that old copy wholesale
+    // would wipe the newer fields (the photo disappears). Every real mutation
+    // stamps a fresh `updatedAt`, so if the cloud copy is NEWER, this push is
+    // a stale replay: skip it and keep the newer cloud truth.
+    try {
+      const cloudSnap = await get(r);
+      if (cloudSnap.exists()) {
+        const cloudOrder = cloudSnap.val();
+        const cloudT = Date.parse(cloudOrder?.updatedAt || "") || 0;
+        const localT = Date.parse(order?.updatedAt || "") || 0;
+        if (cloudT > localT) {
+          console.warn("[firebaseSync] pushOrder skipped for order", order?.id, "— cloud copy is newer (stale local replay)");
+          return true;
+        }
+      }
+    } catch { /* fall through and write normally */ }
+    await set(r, { ...order, _syncedAt: Date.now() });
     return true;
   } catch (e: any) { return false; }
 }

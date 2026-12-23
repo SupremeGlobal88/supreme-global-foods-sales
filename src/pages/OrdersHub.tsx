@@ -5,7 +5,8 @@ import OrdersPage from "./OrdersPage";
 import PickingView from "./PickingView";
 import DeliveryView from "./DeliveryView";
 import ReadyDispatchPanel from "./ReadyDispatchPanel";
-import { Building2, Factory, FileText, Truck } from "lucide-react";
+import SampleTrackingView from "./SampleTrackingView";
+import { Building2, Factory, FileText, Truck, FlaskConical } from "lucide-react";
 
 /**
  * CLUSTER SPINE (script) — the Order page IS the workflow hub:
@@ -18,7 +19,7 @@ import { Building2, Factory, FileText, Truck } from "lucide-react";
 export default function OrdersHub() {
   const { user } = useAuth();
   const { isAdmin } = useRole();
-  const [tab, setTab] = useState<"office" | "factory" | "dispatch" | "trip">("office");
+  const [tab, setTab] = useState<"office" | "factory" | "dispatch" | "trip" | "samples">("office");
 
   // Role guards — identical behaviour to the dedicated logins before the hub.
   if (user?.role === "picker") return <PickingView />;
@@ -26,6 +27,7 @@ export default function OrdersHub() {
 
   const tabs = [
     { key: "office" as const, label: "1 · The Office", sub: "Order queue", icon: Building2 },
+    { key: "samples" as const, label: "5 · Samples", sub: "Rep collection", icon: FlaskConical },
     ...(isAdmin
       ? [
           { key: "factory" as const, label: "2 · The Factory", sub: "Picking", icon: Factory },
@@ -59,7 +61,9 @@ export default function OrdersHub() {
         ))}
       </div>
 
-      {tab === "factory" ? (
+      {tab === "samples" ? (
+        <SampleTrackingView />
+      ) : tab === "factory" ? (
         <PickingView />
       ) : tab === "dispatch" ? (
         <ReadyDispatchPanel />

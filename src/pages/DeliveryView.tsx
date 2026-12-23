@@ -225,8 +225,10 @@ export default function DeliveryView() {
   const { data: customers } = trpc.customer.search.useQuery({ query: " " });
 
   const all = (orders || []) as any[];
+  // Samples are collected by the sales rep (Samples tab) — they never appear
+  // on the driver's trip sheet, need no route and get no customer signature.
   const readyOrders = all
-    .filter((o: any) => o.orderType !== "quote" && o.status === "ready")
+    .filter((o: any) => o.orderType !== "quote" && o.orderType !== "sample" && o.status === "ready")
     .sort((a: any, b: any) => {
       const da = a.deliveryDate ? new Date(a.deliveryDate + "T00:00:00").getTime() : Number.MAX_SAFE_INTEGER;
       const db = b.deliveryDate ? new Date(b.deliveryDate + "T00:00:00").getTime() : Number.MAX_SAFE_INTEGER;

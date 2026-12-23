@@ -1,7 +1,7 @@
 import { useState, useRef } from "react";
 import { trpc } from "@/providers/trpc";
 import { reloadFromStorage, generateInvoiceForOrder, dataService } from "@/lib/dataService";
-import { pushOrder } from "@/lib/firebaseSync";
+import { pushOrder, uploadOrderPhoto } from "@/lib/firebaseSync";
 import { useAuth } from "@/hooks/useAuth";
 import { confirmAmendment, reviewShortStockReport, buildOrderTrail, resolveDeliveryException, reviewDoorReturn } from "@/lib/factoryScenarios";
 import {
@@ -287,11 +287,13 @@ export default function ReadyDispatchPanel() {
         img.onerror = () => { URL.revokeObjectURL(url); reject(new Error("image load failed")); };
         img.src = url;
       });
+      // Upload to Firebase Storage when available; keep the dataUrl fallback.
+      const photoUrl = await uploadOrderPhoto(target.id, "dispatch", dataUrl);
       const raw = localStorage.getItem("sgf_orders");
       const allOrders: any[] = raw ? JSON.parse(raw) : [];
       const idx = allOrders.findIndex((o: any) => o.id == target.id);
       if (idx < 0) { alert("Could not find this order in the local store — try again in a moment."); return; }
-      allOrders[idx] = { ...allOrders[idx], dispatchPhoto: dataUrl, updatedAt: new Date().toISOString() };
+      allOrders[idx] = { ...allOrders[idx], dispatchPhoto: photoUrl || dataUrl, updatedAt: new Date().toISOString() };
       localStorage.setItem("sgf_orders", JSON.stringify(allOrders));
       reloadFromStorage(["sgf_orders"]);
       try { await pushOrder(allOrders[idx]); } catch (e: any) { console.warn("[Dispatch] Firebase push:", e?.message); }

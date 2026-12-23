@@ -2,6 +2,7 @@ import { useState, useRef } from "react";
 import { trpc } from "@/providers/trpc";
 import { reloadFromStorage, generateInvoiceForOrder, dataService } from "@/lib/dataService";
 import { pushOrder, uploadOrderPhoto } from "@/lib/firebaseSync";
+import { getStorageItem, setStorageItem } from "@/lib/compressedStorage";
 import { useAuth } from "@/hooks/useAuth";
 import { confirmAmendment, reviewShortStockReport, buildOrderTrail, resolveDeliveryException, reviewDoorReturn } from "@/lib/factoryScenarios";
 import {
@@ -289,12 +290,14 @@ export default function ReadyDispatchPanel() {
       });
       // Upload to Firebase Storage when available; keep the dataUrl fallback.
       const photoUrl = await uploadOrderPhoto(target.id, "dispatch", dataUrl);
-      const raw = localStorage.getItem("sgf_orders");
+      // v2.13.6 — sgf_orders is LZ-compressed; raw localStorage reads throw on
+      // the compressed blob, which killed every photo save with a generic error.
+      const raw = getStorageItem("sgf_orders");
       const allOrders: any[] = raw ? JSON.parse(raw) : [];
       const idx = allOrders.findIndex((o: any) => o.id == target.id);
       if (idx < 0) { alert("Could not find this order in the local store — try again in a moment."); return; }
       allOrders[idx] = { ...allOrders[idx], dispatchPhoto: photoUrl || dataUrl, updatedAt: new Date().toISOString() };
-      localStorage.setItem("sgf_orders", JSON.stringify(allOrders));
+      setStorageItem("sgf_orders", JSON.stringify(allOrders));
       reloadFromStorage(["sgf_orders"]);
       try { await pushOrder(allOrders[idx]); } catch (e: any) { console.warn("[Dispatch] Firebase push:", e?.message); }
       try { window.dispatchEvent(new CustomEvent("firebaseDataReceived", { detail: { type: "orders", count: 1 } })); } catch {}
@@ -566,10 +569,10 @@ export default function ReadyDispatchPanel() {
                     disabled={shortBusyId !== null}
                     onClick={() => handleReviewShort(order, r.id)}
                     className="btn-secondary text-xs flex-shrink-0"
-                    style={{ opacity: shortBusyId === r.id ? 0.6 : 1 }}
+                    style={{ opacity: shortBusyId === order.id ? 0.6 : 1 }}
                   >
                     <CheckCircle className="w-3 h-3" />
-                    {shortBusyId === r.id ? "Saving..." : "SOH corrected — mark reviewed"}
+                    {shortBusyId === order.id ? "Saving..." : "SOH corrected — mark reviewed"}
                   </button>
                 </div>
               ))}

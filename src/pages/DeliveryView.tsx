@@ -3,11 +3,11 @@ import { trpc } from "@/providers/trpc";
 import { useAuth } from "@/hooks/useAuth";
 import { reloadFromStorage } from "@/lib/dataService";
 import { pushOrder } from "@/lib/firebaseSync";
-import { recordDeliveryException } from "@/lib/factoryScenarios";
+import { recordDeliveryException, recordDoorReturn } from "@/lib/factoryScenarios";
 import {
   Truck, CheckCircle, MapPin, Phone, Camera, X, PenLine,
   Calendar, Banknote, Package, FlaskConical, FileText, Navigation,
-  LocateFixed, AlertTriangle, UserCheck, MessageCircle, Mail,
+  LocateFixed, AlertTriangle, UserCheck, MessageCircle, Mail, RotateCcw,
 } from "lucide-react";
 
 /**
@@ -165,6 +165,22 @@ export default function DeliveryView() {
   const [checkedIn, setCheckedIn] = useState<{ lat: number; lng: number; at: string; distanceKm: number | null } | null>(null);
   const [issueType, setIssueType] = useState<string>("");
   const [exceptionBusy, setExceptionBusy] = useState(false);
+  // SCRIPT g.iv–vii — customer return / exchange at the door
+  const [retOpen, setRetOpen] = useState(false);
+  const [retInvoiceId, setRetInvoiceId] = useState<any | null>(null);
+  const [retQtys, setRetQtys] = useState<Record<number, string>>({});
+  const [retReason, setRetReason] = useState("");
+  const [retExchange, setRetExchange] = useState<"none" | "same" | "different">("none");
+  const [retExId, setRetExId] = useState<any | null>(null);
+  const [retExQty, setRetExQty] = useState("1");
+  const [retExPrice, setRetExPrice] = useState("");
+  const [retExUnit, setRetExUnit] = useState("");
+  const [retPhoto, setRetPhoto] = useState<string | null>(null);
+  const [retPhotoBusy, setRetPhotoBusy] = useState(false);
+  const [retCustSig, setRetCustSig] = useState<string | null>(null);
+  const [retRepSig, setRetRepSig] = useState<string | null>(null);
+  const [retBusy, setRetBusy] = useState(false);
+  const retFileRef = useRef<HTMLInputElement>(null);
   // CLUSTER 4 — signature -> automatic email + WhatsApp to the customer
   const [deliveryNotice, setDeliveryNotice] = useState<{ order: any; customer: any } | null>(null);
   // CLUSTER 4 — cash-up & seals: customer seals the money bag with a free-typed
@@ -228,6 +244,8 @@ export default function DeliveryView() {
     refetchOnMount: "always",
   });
   const { data: customers } = trpc.customer.search.useQuery({ query: " " });
+  // SCRIPT g.iv–vii — replacement product picker for exchanges
+  const { data: products } = trpc.stock.list.useQuery();
 
   const all = (orders || []) as any[];
   // Samples are collected by the sales rep (Samples tab) and customer-collect
@@ -372,6 +390,81 @@ export default function DeliveryView() {
       resetForm();
       try { await utils.order.list.invalidate(); } catch {}
       try { await utils.order.getStats.invalidate(); } catch {}
+    }
+    alert(res.message);
+  }
+
+  /** SCRIPT g.iv–vii — reset the return/exchange form. */
+  function resetRet() {
+    setRetOpen(false);
+    setRetInvoiceId(null);
+    setRetQtys({});
+    setRetReason("");
+    setRetExchange("none");
+    setRetExId(null);
+    setRetExQty("1");
+    setRetExPrice("");
+    setRetExUnit("");
+    setRetPhoto(null);
+    setRetCustSig(null);
+    setRetRepSig(null);
+  }
+
+  async function handleRetPhoto(file: File | undefined) {
+    if (!file) return;
+    setRetPhotoBusy(true);
+    try {
+      setRetPhoto(await compressImage(file));
+    } catch (e: any) {
+      alert("Could not read that photo: " + (e?.message || "unknown error"));
+    } finally {
+      setRetPhotoBusy(false);
+      if (retFileRef.current) retFileRef.current.value = "";
+    }
+  }
+
+  /** SCRIPT g.iv–vii — record a customer return/exchange at the door with
+   *  both signatures. It lands as pending approval — a manager approves
+   *  before goods move or a credit note is issued. */
+  async function submitDoorReturn(order: any) {
+    if (!retInvoiceId) { alert("Select the invoice first."); return; }
+    const items = Object.entries(retQtys)
+      .map(([k, v]) => ({ itemIndex: Number(k), qty: Number(v), reason: retReason }))
+      .filter((x) => Number.isFinite(x.qty) && x.qty > 0);
+    if (items.length === 0) { alert("Enter a quantity for at least one returned item."); return; }
+    let exchangeItems: any[] | null = null;
+    if (retExchange === "different") {
+      const p = (products || []).find((x: any) => String(x.id) === String(retExId));
+      if (!p) { alert("Select the replacement product."); return; }
+      const qty = Number(retExQty);
+      if (!Number.isFinite(qty) || qty <= 0) { alert("Replacement qty must be more than zero."); return; }
+      exchangeItems = [{
+        stockItemId: p.id,
+        productName: p.name || p.productName || "Replacement",
+        qty,
+        unitPrice: Number(retExPrice) || Number(p.unitPrice) || 0,
+        unitLabel: retExUnit || null,
+        conversion: Number(p.conversion) || 1,
+      }];
+    }
+    const label = retExchange === "none" ? "return" : retExchange === "same" ? "same-item exchange" : "exchange for a different item";
+    if (!confirm(`Record a ${label} on the selected invoice? It will await manager approval — no goods move and no credit note until then.`)) return;
+    setRetBusy(true);
+    const res = await recordDoorReturn({
+      invoiceId: retInvoiceId,
+      items,
+      exchangeType: retExchange,
+      exchangeItems,
+      photo: retPhoto,
+      customerSignature: retCustSig,
+      repSignature: retRepSig,
+    }, user?.name || "driver");
+    setRetBusy(false);
+    if (res.ok) {
+      resetRet();
+      try { await utils.order.list.invalidate(); } catch {}
+      try { await utils.invoice.list.invalidate(); } catch {}
+      try { await utils.stock.list.invalidate(); } catch {}
     }
     alert(res.message);
   }
@@ -726,6 +819,135 @@ export default function DeliveryView() {
                           {exceptionBusy ? "Saving..." : "Report Exception (no delivery)"}
                         </button>
                         <span className="text-[10px] text-[#8A8B8C] font-body">issue type + optional photos — no customer signature needed for a refusal</span>
+                      </div>
+
+                      {/* SCRIPT g.iv–vii — customer return / exchange at the door:
+                          invoice + items + qty + reason + photo + BOTH signatures.
+                          A manager approves before goods move or credit is issued. */}
+                      <div className="mt-3 pt-3" style={{ borderTop: "1px solid #18191A" }}>
+                        <button
+                          type="button"
+                          disabled={retBusy}
+                          onClick={() => { if (retOpen) { resetRet(); } else { setRetOpen(true); } }}
+                          className="btn-secondary text-xs w-full justify-center"
+                          style={{ borderColor: "rgba(212,168,67,0.4)", color: "#D4A843", opacity: retBusy ? 0.6 : 1 }}
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          {retOpen ? "Close Return / Exchange" : "Customer Return / Exchange"}
+                        </button>
+
+                        {retOpen && (() => {
+                          const customerInvoices = (invoices || []).filter((i: any) => i.customerId == order.customerId && i.status !== "cancelled" && !i.creditNote);
+                          const selInvoice = customerInvoices.find((i: any) => i.id == retInvoiceId);
+                          const retOrder = selInvoice ? all.find((o: any) => o.id == selInvoice.orderId) : null;
+                          return (
+                            <div className="mt-3 space-y-3 p-3 rounded-lg" style={{ border: "1px solid #2A2B2C" }}>
+                              <div>
+                                <label className="label-text block mb-1.5">Invoice *</label>
+                                <select
+                                  value={retInvoiceId ?? ""}
+                                  onChange={(e) => { const v = e.target.value; setRetInvoiceId(v ? Number(v) : null); setRetQtys({}); }}
+                                  className="input-field w-full text-sm"
+                                >
+                                  <option value="">Select invoice…</option>
+                                  {customerInvoices.map((i: any) => (
+                                    <option key={i.id} value={i.id}>{i.invoiceNumber} — {i.customer || order.customerName} (R {Number(i.total || 0).toLocaleString("en-ZA", { minimumFractionDigits: 2 })})</option>
+                                  ))}
+                                </select>
+                              </div>
+
+                              {retOrder && (
+                                <>
+                                  <div className="text-[10px] font-mono-data" style={{ color: "#8A8B8C" }}>{retOrder.orderNumber} — items coming back:</div>
+                                  {(retOrder.items || []).map((it: any, i: number) => (
+                                    <div key={i} className="flex items-center gap-2">
+                                      <span className="text-xs font-body text-[#E8E8E9] flex-1 truncate">{it.productName}{it.unitLabel ? <span className="text-[#8A8B8C]"> ({it.unitLabel})</span> : ""}</span>
+                                      <input
+                                        type="number" min="0" max={it.quantity}
+                                        value={retQtys[i] ?? ""}
+                                        onChange={(e) => setRetQtys((p) => ({ ...p, [i]: e.target.value }))}
+                                        className="input-field w-20 text-xs text-right"
+                                        placeholder={`max ${it.quantity}`}
+                                      />
+                                    </div>
+                                  ))}
+                                  <div>
+                                    <label className="label-text block mb-1.5">Reason</label>
+                                    <input value={retReason} onChange={(e) => setRetReason(e.target.value)} className="input-field w-full text-xs" placeholder="e.g. damaged on arrival, wrong item ordered" />
+                                  </div>
+
+                                  <div>
+                                    <label className="label-text block mb-1.5">Exchange?</label>
+                                    <select value={retExchange} onChange={(e) => setRetExchange(e.target.value as any)} className="input-field w-full text-sm">
+                                      <option value="none">Return only — credit note after manager approval</option>
+                                      <option value="same">Exchange — same item swap (replacement off the truck now)</option>
+                                      <option value="different">Exchange — different item (invoice rebalanced)</option>
+                                    </select>
+                                  </div>
+
+                                  {retExchange === "different" && (
+                                    <div className="space-y-2 p-2 rounded-md" style={{ border: "1px dashed #2A2B2C" }}>
+                                      <select
+                                        value={retExId ?? ""}
+                                        onChange={(e) => {
+                                          const id = e.target.value;
+                                          setRetExId(id || null);
+                                          const p = (products || []).find((x: any) => String(x.id) === id);
+                                          if (p) { setRetExPrice(String(Number(p.unitPrice) || 0)); setRetExUnit(p.unitLabel || p.unit || ""); }
+                                        }}
+                                        className="input-field w-full text-xs"
+                                      >
+                                        <option value="">Replacement product…</option>
+                                        {(products || []).map((p: any) => (<option key={p.id} value={p.id}>{p.name || p.productName}</option>))}
+                                      </select>
+                                      <div className="flex gap-2">
+                                        <input type="number" min="1" value={retExQty} onChange={(e) => setRetExQty(e.target.value)} className="input-field w-20 text-xs" title="Qty" />
+                                        <input type="number" min="0" step="0.01" value={retExPrice} onChange={(e) => setRetExPrice(e.target.value)} className="input-field flex-1 text-xs" title="Unit price (R)" placeholder="Unit price R" />
+                                      </div>
+                                      <div className="text-[10px] text-[#8A8B8C] font-body">Replacement is added to the order — the invoice is rebalanced and the price difference stays outstanding (or nets against the credit note if cheaper).</div>
+                                    </div>
+                                  )}
+                                  {retExchange === "same" && (
+                                    <div className="text-[10px] font-body" style={{ color: "#D4A843" }}>Same-item swap: return exactly one line. The replacement comes off the truck now — no money moves, returned goods go to the factory holding area.</div>
+                                  )}
+
+                                  <div>
+                                    <label className="label-text block mb-1.5 flex items-center gap-1"><Camera className="w-3 h-3" /> Photo of returned stock *</label>
+                                    {retPhoto ? (
+                                      <div className="relative inline-block">
+                                        <img src={retPhoto} alt="Returned stock" className="rounded-md object-cover" style={{ width: 72, height: 72, border: "1px solid #2A2B2C" }} />
+                                        <button type="button" onClick={() => setRetPhoto(null)} className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full flex items-center justify-center cursor-pointer" style={{ backgroundColor: "#EF4444", color: "#fff" }} title="Retake"><X className="w-3 h-3" /></button>
+                                      </div>
+                                    ) : (
+                                      <button type="button" disabled={retPhotoBusy} onClick={() => retFileRef.current?.click()} className="rounded-md flex flex-col items-center justify-center cursor-pointer" style={{ width: 72, height: 72, border: "2px dashed #2A2B2C", color: "#8A8B8C", opacity: retPhotoBusy ? 0.5 : 1 }}>
+                                        <Camera className="w-5 h-5" /><span className="text-[10px] mt-1">{retPhotoBusy ? "..." : "Add"}</span>
+                                      </button>
+                                    )}
+                                    <input ref={retFileRef} type="file" accept="image/*" capture="environment" className="hidden" onChange={(e) => handleRetPhoto(e.target.files?.[0])} />
+                                  </div>
+
+                                  <div>
+                                    <label className="label-text block mb-1.5"><PenLine className="w-3 h-3 inline" /> Customer signature *</label>
+                                    <SignaturePad onChange={setRetCustSig} />
+                                  </div>
+                                  <div>
+                                    <label className="label-text block mb-1.5"><PenLine className="w-3 h-3 inline" /> Rep / driver signature *</label>
+                                    <SignaturePad onChange={setRetRepSig} />
+                                  </div>
+
+                                  <div className="text-[10px] text-[#8A8B8C] font-body">A manager or super admin must approve this before goods move or a credit note is issued. Exchange differences are handled on the rebalanced invoice.</div>
+                                  <button type="button" disabled={retBusy} onClick={() => submitDoorReturn(order)} className="btn-primary w-full justify-center text-xs" style={{ opacity: retBusy ? 0.6 : 1 }}>
+                                    <RotateCcw className="w-3 h-3" />
+                                    {retBusy ? "Saving..." : "Record Return / Exchange — await approval"}
+                                  </button>
+                                </>
+                              )}
+                              {!selInvoice && customerInvoices.length === 0 && (
+                                <div className="text-[11px] text-[#8A8B8C] font-body">No open invoices for this customer.</div>
+                              )}
+                            </div>
+                          );
+                        })()}
                       </div>
                     </>
                   )}

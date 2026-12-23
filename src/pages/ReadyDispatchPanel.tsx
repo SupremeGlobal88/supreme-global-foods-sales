@@ -3,7 +3,7 @@ import { trpc } from "@/providers/trpc";
 import { reloadFromStorage, generateInvoiceForOrder, dataService } from "@/lib/dataService";
 import { pushOrder } from "@/lib/firebaseSync";
 import { useAuth } from "@/hooks/useAuth";
-import { confirmAmendment, reviewShortStockReport, buildOrderTrail, resolveDeliveryException } from "@/lib/factoryScenarios";
+import { confirmAmendment, reviewShortStockReport, buildOrderTrail, resolveDeliveryException, reviewDoorReturn } from "@/lib/factoryScenarios";
 import {
   Camera, CheckCircle, FileText, FlaskConical, MessageCircle, Mail,
   Navigation, X, AlertTriangle, Truck, Pencil, History, RotateCcw, Ban,
@@ -106,6 +106,30 @@ export default function ReadyDispatchPanel() {
     .filter((x: any) => x.reports.length > 0);
   // ITEM 7 — at-the-door delivery exceptions waiting for office resolution.
   const deliveryExceptions = all.filter((o: any) => o.status === "delivery_exception");
+  // SCRIPT g.iv–vii — door returns/exchanges awaiting manager approval.
+  const pendingDoorReturns = all
+    .map((o: any) => ({ order: o, entries: (o.doorReturns || []).filter((d: any) => d.status === "pending_approval") }))
+    .filter((x: any) => x.entries.length > 0);
+  // Only a manager / super admin may approve returns (script g.vi).
+  const canApproveReturns = ["admin", "super_admin", "sales_manager"].includes(user?.role || "");
+
+  async function handleReviewDoorReturn(order: any, entry: any, action: "approve" | "reject") {
+    const lines = (entry.items || []).map((i: any) => `• ${i.qty}${i.unitLabel ? " " + i.unitLabel : ""} ${i.productName}`).join("\n");
+    const ex = entry.exchange?.type;
+    const msg = action === "approve"
+      ? `Approve this door return on ${order.orderNumber}?\n\n${lines}\n\n${ex === "same" ? "Same-item swap — replacement already left with the customer; returned goods go to holding (no credit note)." : ex === "different" ? "Different-item exchange — returned goods go to holding, a credit note is issued, and the invoice is rebalanced (difference outstanding)." : "Return only — goods go to holding and a credit note is issued."}\n\nSigned by customer + ${entry.by}.`
+      : `Reject this door return on ${order.orderNumber}?\n\n${lines}\n\nNothing will move or be credited.`;
+    if (!confirm(msg)) return;
+    setExceptionBusyId(order.id + ":" + entry.id);
+    const res = await reviewDoorReturn(order.id, entry.id, action, user?.name || "office");
+    setExceptionBusyId(null);
+    if (res.ok) {
+      try { await utils.order.list.invalidate(); } catch {}
+      try { await utils.invoice.list.invalidate(); } catch {}
+      try { await utils.stock.list.invalidate(); } catch {}
+    }
+    alert(res.message);
+  }
 
   async function handleResolveException(order: any, action: "re_deliver" | "delivered" | "cancel") {
     const ex = order.deliveryException || {};
@@ -377,6 +401,79 @@ export default function ReadyDispatchPanel() {
                 </div>
               </div>
             );
+          })}
+        </div>
+      )}
+
+      {/* SCRIPT g.iv–vii — door returns/exchanges awaiting manager approval */}
+      {pendingDoorReturns.length > 0 && (
+        <div className="card-surface overflow-hidden" style={{ borderLeft: "4px solid #D4A843" }}>
+          <div className="p-4" style={{ backgroundColor: "rgba(212,168,67,0.07)", borderBottom: "1px solid #18191A" }}>
+            <div className="flex items-center gap-2 font-body font-semibold text-sm" style={{ color: "#D4A843" }}>
+              <RotateCcw className="w-4 h-4" /> DOOR RETURNS / EXCHANGES AWAITING MANAGER APPROVAL ({pendingDoorReturns.reduce((n: number, x: any) => n + x.entries.length, 0)})
+            </div>
+            <div className="text-[10px] font-body mt-1" style={{ color: "#8A8B8C" }}>
+              Recorded at the customer with both signatures. Approve to move goods to the holding area and issue credit notes; the factory restocks from holding later.
+            </div>
+          </div>
+          {pendingDoorReturns.map(({ order, entries }: any) => {
+            const cust = getCustomer(order.customerId);
+            return entries.map((d: any) => {
+              const busy = exceptionBusyId === order.id + ":" + d.id;
+              const ex = d.exchange?.type;
+              return (
+                <div key={d.id} className="px-4 py-3" style={{ borderBottom: "1px solid #18191A" }}>
+                  <div className="flex items-start justify-between gap-3 flex-wrap">
+                    <div className="min-w-0">
+                      <div className="font-mono-data text-sm" style={{ color: "#D4A843" }}>{order.orderNumber}</div>
+                      <div className="font-body font-semibold text-white text-sm">{cust?.name || order.customerName || "N/A"}</div>
+                      <div className="text-[10px] text-[#8A8B8C] font-body mt-0.5">
+                        vs {d.invoiceNumber} · recorded {d.at ? new Date(d.at).toLocaleString("en-ZA", { dateStyle: "short", timeStyle: "short" }) : "—"} by {d.by || "—"}
+                        {ex && ex !== "none" ? ` · EXCHANGE (${ex === "same" ? "same-item swap" : "different item"})` : " · return only"}
+                      </div>
+                    </div>
+                    {d.photo && <img src={d.photo} alt="Returned stock" className="rounded-md object-cover flex-shrink-0" style={{ width: 56, height: 56, border: "1px solid #2A2B2C" }} />}
+                  </div>
+                  <div className="mt-2 space-y-1">
+                    {(d.items || []).map((i: any, ii: number) => (
+                      <div key={ii} className="flex items-center justify-between text-xs py-1 font-body" style={{ borderBottom: "1px solid #18191A" }}>
+                        <span className="text-[#E8E8E9] truncate">{i.qty}{i.unitLabel ? ` ${i.unitLabel}` : ""} {i.productName}</span>
+                        <span className="font-mono-data flex-shrink-0 ml-3" style={{ color: "#8A8B8C" }}>R {Number(i.unitPrice || 0).toLocaleString("en-ZA", { minimumFractionDigits: 2 })} · {i.reason || "—"}</span>
+                      </div>
+                    ))}
+                  </div>
+                  {(d.exchange?.items || []).length > 0 && (
+                    <div className="mt-1 space-y-1">
+                      {(d.exchange.items || []).map((i: any, ii: number) => (
+                        <div key={ii} className="flex items-center justify-between text-xs py-1 font-body" style={{ borderBottom: "1px solid #18191A" }}>
+                          <span className="text-[#E8E8E9] truncate">→ replacement: {i.qty} {i.productName}</span>
+                          <span className="font-mono-data flex-shrink-0 ml-3" style={{ color: "#D4A843" }}>R {Number(i.unitPrice || 0).toLocaleString("en-ZA", { minimumFractionDigits: 2 })}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <div className="mt-2 flex items-center gap-2 flex-wrap">
+                    {d.customerSignature && <img src={d.customerSignature} alt="Customer signature" className="rounded-md bg-white" style={{ width: 96, height: 40, objectFit: "contain" }} title="Customer signature" />}
+                    {d.repSignature && <img src={d.repSignature} alt="Rep signature" className="rounded-md bg-white" style={{ width: 96, height: 40, objectFit: "contain" }} title="Rep signature" />}
+                    <span className="text-[9px] font-body" style={{ color: "#5A5B5C" }}>customer / rep</span>
+                  </div>
+                  {canApproveReturns ? (
+                    <div className="flex gap-2 mt-3 flex-wrap">
+                      <button type="button" disabled={busy} onClick={() => handleReviewDoorReturn(order, d, "approve")} className="btn-primary text-xs flex-shrink-0" style={{ opacity: busy ? 0.6 : 1 }}>
+                        <CheckCircle className="w-3 h-3" />
+                        {busy ? "Saving..." : "Approve"}
+                      </button>
+                      <button type="button" disabled={busy} onClick={() => handleReviewDoorReturn(order, d, "reject")} className="btn-secondary text-xs flex-shrink-0" style={{ borderColor: "rgba(239,68,68,0.35)", color: "#EF4444", opacity: busy ? 0.6 : 1 }}>
+                        <Ban className="w-3 h-3" />
+                        Reject
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="mt-3 text-[10px] font-body" style={{ color: "#8A8B8C" }}>Awaiting approval from a manager or super admin.</div>
+                  )}
+                </div>
+              );
+            });
           })}
         </div>
       )}

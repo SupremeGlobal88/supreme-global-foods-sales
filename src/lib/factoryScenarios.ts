@@ -25,6 +25,12 @@ import { pushOrder, pushProducts, pushInvoice, pushAudit } from "./firebaseSync"
  *   goods to sellable or discards them. A credit note (RC invoice, balanceDue
  *   0) is issued automatically and linked to the order.
  *
+ * ITEM 7 — AT-THE-DOOR DELIVERY EXCEPTIONS
+ *   Driver/rep raises an exception (refused / damaged / short / partial) with
+ *   photos + reason; the order moves to status "delivery_exception" so the
+ *   office can see it. The office resolves: re-deliver, mark delivered, or
+ *   cancel (write-off). Exceptions NEVER auto-create returns.
+ *
  * Q7 — buildOrderTrail() renders the full lifecycle (captured → picking →
  *   ready → delivered/collected → invoiced → paid) for the traceability view.
  *
@@ -453,6 +459,108 @@ export async function reviewHolding(
   }
 }
 
+// ---------- ITEM 7 — at-the-door delivery exceptions ----------
+
+export interface DeliveryExceptionInput {
+  type: string; // short | damaged | refused | partial | other
+  note: string;
+  photos: string[];
+  checkIn: { lat: number; lng: number; at: string; distanceKm?: number | null } | null;
+}
+
+/**
+ * DRIVER AT THE DOOR — exception instead of delivery (script item 7).
+ * Refused / damaged / short / partial: the order moves into an exception
+ * state (status "delivery_exception") so the office can see it and decide.
+ * Nothing is auto-returned or restocked — the office resolves it explicitly.
+ */
+export async function recordDeliveryException(
+  orderId: any,
+  input: DeliveryExceptionInput,
+  byUser: string
+): Promise<{ ok: boolean; message: string }> {
+  try {
+    const { all, idx, order } = findOrder(orderId);
+    if (!order) return { ok: false, message: "Order not found — try again in a moment." };
+    if (order.status !== "ready") return { ok: false, message: "This order is no longer on the trip sheet." };
+    if (!input.type) return { ok: false, message: "Select the issue type first." };
+    const nowIso = new Date().toISOString();
+    all[idx] = {
+      ...order,
+      status: "delivery_exception",
+      deliveryException: {
+        type: input.type,
+        note: input.note || null,
+        photos: input.photos || [],
+        checkIn: input.checkIn || null,
+        at: nowIso,
+        by: byUser,
+        resolution: null,
+      },
+      updatedAt: nowIso,
+    };
+    writeStore("sgf_orders", all);
+    reloadFromStorage(["sgf_orders"]);
+    try { await pushOrder(all[idx]); } catch (e: any) { console.warn("[factoryScenarios] push:", e?.message); }
+    notifyOrdersChanged();
+    const typeLabel = { short: "Short delivery", damaged: "Damaged goods", refused: "Delivery refused", partial: "Partial delivery", other: "Other issue" }[input.type] || input.type;
+    await audit("DELIVERY_EXCEPTION", "order", orderId,
+      `Delivery exception on ${order.orderNumber || orderId} by ${byUser}: ${typeLabel}${input.note ? ` — ${input.note}` : ""}${input.photos?.length ? ` (${input.photos.length} photo(s))` : ""}. Order moved to exception state — awaiting office resolution.`,
+      byUser);
+    return { ok: true, message: `${typeLabel} recorded. The office will resolve this — continue to your next stop.` };
+  } catch (e: any) {
+    console.warn("[factoryScenarios] delivery exception:", e?.message);
+    return { ok: false, message: "The exception could not be saved — please try again." };
+  }
+}
+
+/**
+ * OFFICE RESOLUTION of a delivery exception (script item 7).
+ *  re_deliver — order goes back to Ready and re-joins the trip sheet
+ *  delivered — the office confirms delivery after sorting it out with the customer
+ *  cancel    — write-off; order cancelled (stock/invoicing handled via the
+ *              normal office flows — exceptions never auto-create returns)
+ */
+export async function resolveDeliveryException(
+  orderId: any,
+  action: "re_deliver" | "delivered" | "cancel",
+  byUser: string
+): Promise<{ ok: boolean; message: string }> {
+  try {
+    const { all, idx, order } = findOrder(orderId);
+    if (!order || order.status !== "delivery_exception") return { ok: false, message: "This exception has already been resolved." };
+    const nowIso = new Date().toISOString();
+    let next: any = { ...order, updatedAt: nowIso };
+    let label = "";
+    if (action === "re_deliver") {
+      next.status = "ready";
+      label = "re-queued for delivery";
+    } else if (action === "delivered") {
+      next.status = "delivered";
+      next.deliveredAt = nowIso;
+      next.deliveredBy = byUser;
+      next.deliveryIssue = order.deliveryException?.note || order.deliveryException?.type || null;
+      label = "marked delivered by the office";
+    } else {
+      next.status = "cancelled";
+      label = "cancelled (write-off)";
+    }
+    next.deliveryException = { ...order.deliveryException, resolution: { action, at: nowIso, by: byUser } };
+    all[idx] = next;
+    writeStore("sgf_orders", all);
+    reloadFromStorage(["sgf_orders"]);
+    try { await pushOrder(all[idx]); } catch (e: any) { console.warn("[factoryScenarios] push:", e?.message); }
+    notifyOrdersChanged();
+    await audit("DELIVERY_EXCEPTION_RESOLVED", "order", orderId,
+      `Delivery exception on ${order.orderNumber || orderId} resolved by ${byUser}: ${label}.`,
+      byUser);
+    return { ok: true, message: `Order ${label}.` };
+  } catch (e: any) {
+    console.warn("[factoryScenarios] resolve exception:", e?.message);
+    return { ok: false, message: "Could not resolve the exception — please try again." };
+  }
+}
+
 // ---------- Q7 — traceability lifecycle ----------
 
 export interface TrailEntry {
@@ -475,7 +583,12 @@ export function buildOrderTrail(order: any, invoice?: any): TrailEntry[] {
   for (const r of order.shortStockReports || []) push(r.at, "Short stock reported", `${r.by || ""}: ${(r.items || []).map((i: any) => `${i.productName} short ${i.shortQty}`).join("; ")}${r.status === "open" ? " — open" : " — reviewed"}`);
   if (order.pickingCompletedAt) push(order.pickingCompletedAt, "Picking completed", "");
   if (order.status === "ready" && order.readyAt) push(order.readyAt, "Ready for delivery", "");
-  if (order.factoryCancel) push(order.factoryCancel.at, "Cancelled — return to barrels", `${(order.factoryCancel.items || []).length} item(s) — ${order.factoryCancel.pickerConfirmedAt ? "picker confirmed return" : "awaiting picker confirmation"}`);
+  if (order.deliveryException) {
+    push(order.deliveryException.at, "Delivery exception raised", `${order.deliveryException.type || "issue"} — ${order.deliveryException.by || ""}${order.deliveryException.checkIn?.lat ? ` · GPS ${Number(order.deliveryException.checkIn.lat).toFixed(4)}, ${Number(order.deliveryException.checkIn.lng).toFixed(4)}` : ""}${order.deliveryException.resolution ? "" : " — AWAITING OFFICE RESOLUTION"}`);
+    if (order.deliveryException.resolution) {
+      push(order.deliveryException.resolution.at, "Exception resolved", `${order.deliveryException.resolution.action === "re_deliver" ? "Re-queued for delivery" : order.deliveryException.resolution.action === "delivered" ? "Marked delivered by office" : "Order cancelled (write-off)"} by ${order.deliveryException.resolution.by || ""}`);
+    }
+  }
   if (order.deliveredAt) {
     push(order.deliveredAt, order.collectionMethod === "customer_collect" ? "Collected by customer at factory" : "Delivered",
       `${order.deliveredBy || ""}${order.deliveryCheckIn?.lat ? ` · GPS ${Number(order.deliveryCheckIn.lat).toFixed(4)}, ${Number(order.deliveryCheckIn.lng).toFixed(4)}` : ""}${order.collectionMethod === "customer_collect" ? `${order.collectedByName ? ` · collected by ${order.collectedByName}` : ""}${order.collectedByVehicle ? ` (${order.collectedByVehicle})` : ""}` : ""}${order.deliveryIssue ? ` · issue: ${order.deliveryIssue}` : ""}`);

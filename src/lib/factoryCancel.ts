@@ -1,5 +1,6 @@
 import { pushOrder, pushProducts } from "./firebaseSync";
 import { dataService, reloadFromStorage } from "./dataService";
+import { getStorageItem, setStorageItem } from "./compressedStorage";
 
 /**
  * SCENARIO 2 — CANCELLATION AFTER PICKING HAS STARTED (script)
@@ -51,7 +52,9 @@ export async function ensureFactoryCancelFlag(order: any): Promise<boolean> {
   if (!needsPickerConfirm(order)) return false;
   if (order.factoryCancel) return true;
   try {
-    const raw = localStorage.getItem("sgf_orders");
+    // v2.13.5 — read through the compressed-storage wrapper (sgf_orders is
+    // LZ-compressed; raw localStorage reads throw on JSON.parse).
+    const raw = getStorageItem("sgf_orders");
     const all: any[] = raw ? JSON.parse(raw) : [];
     const idx = all.findIndex((o: any) => o.id == order.id);
     if (idx < 0) return false;
@@ -66,7 +69,7 @@ export async function ensureFactoryCancelFlag(order: any): Promise<boolean> {
       } satisfies FactoryCancelBlock,
       updatedAt: all[idx].updatedAt, // keep original cancel timestamp
     };
-    localStorage.setItem("sgf_orders", JSON.stringify(all));
+    setStorageItem("sgf_orders", JSON.stringify(all));
     reloadFromStorage(["sgf_orders"]);
     try { await pushOrder(all[idx]); } catch (e: any) { console.warn("[factoryCancel] push flag:", e?.message); }
     return true;
@@ -79,7 +82,7 @@ export async function ensureFactoryCancelFlag(order: any): Promise<boolean> {
 /** Picker confirms the picked items were physically returned to the barrels. */
 export async function confirmFactoryReturn(orderId: any, pickerName: string): Promise<boolean> {
   try {
-    const raw = localStorage.getItem("sgf_orders");
+    const raw = getStorageItem("sgf_orders");
     const all: any[] = raw ? JSON.parse(raw) : [];
     const idx = all.findIndex((o: any) => o.id == orderId);
     if (idx < 0) return false;
@@ -90,7 +93,7 @@ export async function confirmFactoryReturn(orderId: any, pickerName: string): Pr
       factoryCancel: { ...fc, pickerConfirmedAt: new Date().toISOString(), pickerConfirmedBy: pickerName },
       updatedAt: new Date().toISOString(),
     };
-    localStorage.setItem("sgf_orders", JSON.stringify(all));
+    setStorageItem("sgf_orders", JSON.stringify(all));
     reloadFromStorage(["sgf_orders"]);
     try { await pushOrder(all[idx]); } catch (e: any) { console.warn("[factoryCancel] push order:", e?.message); }
     // Re-sync stock so the restocked SOH is visible everywhere immediately.

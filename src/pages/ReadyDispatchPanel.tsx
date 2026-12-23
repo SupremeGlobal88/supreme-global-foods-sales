@@ -3,10 +3,10 @@ import { trpc } from "@/providers/trpc";
 import { reloadFromStorage, generateInvoiceForOrder, dataService } from "@/lib/dataService";
 import { pushOrder } from "@/lib/firebaseSync";
 import { useAuth } from "@/hooks/useAuth";
-import { confirmAmendment, reviewShortStockReport, buildOrderTrail } from "@/lib/factoryScenarios";
+import { confirmAmendment, reviewShortStockReport, buildOrderTrail, resolveDeliveryException } from "@/lib/factoryScenarios";
 import {
   Camera, CheckCircle, FileText, FlaskConical, MessageCircle, Mail,
-  Navigation, X, AlertTriangle, Truck, Pencil, History,
+  Navigation, X, AlertTriangle, Truck, Pencil, History, RotateCcw, Ban,
 } from "lucide-react";
 
 /**
@@ -34,6 +34,7 @@ export default function ReadyDispatchPanel() {
   const [amendBusyId, setAmendBusyId] = useState<any | null>(null);
   const [shortBusyId, setShortBusyId] = useState<any | null>(null);
   const [trailFor, setTrailFor] = useState<any | null>(null);
+  const [exceptionBusyId, setExceptionBusyId] = useState<any | null>(null);
   const photoFileRef = useRef<HTMLInputElement>(null);
   const photoTargetRef = useRef<any>(null);
 
@@ -103,6 +104,25 @@ export default function ReadyDispatchPanel() {
   const openShortReports = all
     .map((o: any) => ({ order: o, reports: (o.shortStockReports || []).filter((r: any) => r.status === "open") }))
     .filter((x: any) => x.reports.length > 0);
+  // ITEM 7 — at-the-door delivery exceptions waiting for office resolution.
+  const deliveryExceptions = all.filter((o: any) => o.status === "delivery_exception");
+
+  async function handleResolveException(order: any, action: "re_deliver" | "delivered" | "cancel") {
+    const ex = order.deliveryException || {};
+    const typeLabel = { short: "Short delivery", damaged: "Damaged goods", refused: "Delivery refused", partial: "Partial delivery", other: "Other issue" }[ex.type] || "Issue";
+    const actionLabel = action === "re_deliver" ? "re-queue it for delivery (tomorrow's run)" : action === "delivered" ? "mark it delivered after sorting it out with the customer" : "cancel the order (write-off)";
+    if (!confirm(`Resolve ${typeLabel} on ${order.orderNumber}?\n\nDriver: ${ex.by || "—"}${ex.note ? `\nNote: ${ex.note}` : ""}\n\nAction: ${actionLabel}\n\nExceptions never auto-create returns — handle any goods manually after this.`)) return;
+    setExceptionBusyId(order.id);
+    const res = await resolveDeliveryException(order.id, action, user?.name || "office");
+    setExceptionBusyId(null);
+    if (res.ok) {
+      try { await utils.order.list.invalidate(); } catch {}
+      try { await utils.order.getStats.invalidate(); } catch {}
+      alert(res.message);
+    } else {
+      alert(res.message);
+    }
+  }
 
   async function handleConfirmAmendment(order: any) {
     const a = order.amendment;
@@ -286,6 +306,81 @@ export default function ReadyDispatchPanel() {
         </div>
       </div>
 
+      {/* ITEM 7 — at-the-door delivery exceptions awaiting office resolution */}
+      {deliveryExceptions.length > 0 && (
+        <div className="card-surface overflow-hidden" style={{ borderLeft: "4px solid #EF4444" }}>
+          <div className="p-4" style={{ backgroundColor: "rgba(239,68,68,0.07)", borderBottom: "1px solid #18191A" }}>
+            <div className="flex items-center gap-2 font-body font-semibold text-sm" style={{ color: "#EF4444" }}>
+              <AlertTriangle className="w-4 h-4" /> DELIVERY EXCEPTIONS — DRIVER COULD NOT DELIVER ({deliveryExceptions.length})
+            </div>
+            <div className="text-[10px] font-body mt-1" style={{ color: "#8A8B8C" }}>
+              These orders left the trip sheet at the door. Nothing is auto-returned or restocked — resolve each one below and handle any goods physically.
+            </div>
+          </div>
+          {deliveryExceptions.map((order: any) => {
+            const ex = order.deliveryException || {};
+            const cust = getCustomer(order.customerId);
+            const typeLabel = { short: "Short delivery", damaged: "Damaged goods", refused: "Delivery refused", partial: "Partial delivery", other: "Other issue" }[ex.type] || "Issue";
+            const busy = exceptionBusyId === order.id;
+            return (
+              <div key={order.id} className="px-4 py-3" style={{ borderBottom: "1px solid #18191A" }}>
+                <div className="flex items-start justify-between gap-3 flex-wrap">
+                  <div className="min-w-0">
+                    <div className="font-mono-data text-sm" style={{ color: "#D4A843" }}>{order.orderNumber}</div>
+                    <div className="font-body font-semibold text-white text-sm">{cust?.name || order.customerName || "N/A"}</div>
+                    <div className="text-[10px] text-[#8A8B8C] font-body mt-0.5">
+                      <span style={{ color: "#EF4444" }}>{typeLabel}</span>
+                      {" "}· reported {ex.at ? new Date(ex.at).toLocaleString("en-ZA", { dateStyle: "short", timeStyle: "short" }) : "—"} by {ex.by || "—"}
+                      {ex.checkIn?.lat ? ` · GPS ${Number(ex.checkIn.lat).toFixed(4)}, ${Number(ex.checkIn.lng).toFixed(4)}` : ""}
+                    </div>
+                  </div>
+                </div>
+                {ex.note && <div className="mt-2 text-[11px] font-body" style={{ color: "#E8E8E9" }}>Driver note: {ex.note}</div>}
+                {(ex.photos || []).length > 0 && (
+                  <div className="mt-2 flex gap-2 flex-wrap">
+                    {ex.photos.map((p: string, i: number) => (
+                      <img key={i} src={p} alt="Exception" className="rounded-md object-cover" style={{ width: 56, height: 56, border: "1px solid #2A2B2C" }} />
+                    ))}
+                  </div>
+                )}
+                <div className="flex gap-2 mt-3 flex-wrap">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => handleResolveException(order, "re_deliver")}
+                    className="btn-primary text-xs flex-shrink-0"
+                    style={{ opacity: busy ? 0.6 : 1 }}
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    {busy ? "Saving..." : "Re-deliver"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => handleResolveException(order, "delivered")}
+                    className="btn-secondary text-xs flex-shrink-0"
+                    style={{ opacity: busy ? 0.6 : 1 }}
+                  >
+                    <CheckCircle className="w-3 h-3" />
+                    Mark Delivered
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => handleResolveException(order, "cancel")}
+                    className="btn-secondary text-xs flex-shrink-0"
+                    style={{ borderColor: "rgba(239,68,68,0.35)", color: "#EF4444", opacity: busy ? 0.6 : 1 }}
+                  >
+                    <Ban className="w-3 h-3" />
+                    Cancel (write-off)
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
       {/* v2.13.0 SCENARIO 1 — amendments awaiting office confirmation */}
       {pendingAmendments.length > 0 && (
         <div className="card-surface overflow-hidden" style={{ borderLeft: "4px solid #D4A843" }}>
@@ -398,7 +493,7 @@ export default function ReadyDispatchPanel() {
           </div>
           <div className="flex gap-2 flex-wrap">
             <button type="button" onClick={() => notifyWhatsApp(currentStop)} className="btn-secondary text-xs" style={{ borderColor: "rgba(37,211,102,0.3)", color: "#25D366" }}><MessageCircle className="w-3 h-3" /> Send WhatsApp</button>
-            <button type="button" onClick={() => notifyEmail(currentStop)} className="btn-secondary text-xs" style={{ borderColor: "rgba(59,130,246,0.3)", color: "#3B82F6" }}><Mail className="w-3 h-3" /> Send Email</button>
+            <button type="button" onClick={() =>notifyEmail(currentStop)} className="btn-secondary text-xs" style={{ borderColor: "rgba(59,130,246,0.3)", color: "#3B82F6" }}><Mail className="w-3 h-3" /> Send Email</button>
             {(notifyIdx || 0) < notifyList.length - 1 ? (
               <button type="button" onClick={() => setNotifyIdx((notifyIdx || 0) + 1)} className="btn-primary text-xs">Next Stop &rarr;</button>
             ) : (

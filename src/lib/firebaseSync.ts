@@ -296,6 +296,10 @@ export async function pushOrder(order: any): Promise<boolean> {
     // would wipe the newer fields (the photo disappears). Every real mutation
     // stamps a fresh `updatedAt`, so if the cloud copy is NEWER, this push is
     // a stale replay: skip it and keep the newer cloud truth.
+    // v2.13.8 — cloud-only fields (photos/signatures saved from another
+    // device) are preserved on every accepted write: {...cloud, ...local}
+    // keeps keys the local copy doesn't have, while the local copy still wins
+    // for every key it carries (explicit nulls included).
     try {
       const cloudSnap = await get(r);
       if (cloudSnap.exists()) {
@@ -306,6 +310,8 @@ export async function pushOrder(order: any): Promise<boolean> {
           console.warn("[firebaseSync] pushOrder skipped for order", order?.id, "— cloud copy is newer (stale local replay)");
           return true;
         }
+        await set(r, { ...cloudOrder, ...cleanForFirebase(order), _syncedAt: Date.now() });
+        return true;
       }
     } catch { /* fall through and write normally */ }
     await set(r, { ...order, _syncedAt: Date.now() });
@@ -357,6 +363,7 @@ export async function pushOrders(orders: any[]): Promise<{ success: boolean; err
     await set(ref(db, "orders"), orders);
     return { success: true };
   } catch (e: any) {
+
     return { success: false, error: e.message };
   }
 }

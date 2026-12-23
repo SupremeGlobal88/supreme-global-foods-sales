@@ -1,8 +1,9 @@
 import { Camera, CheckCircle, FlaskConical, MessageCircle, Mail, X, AlertTriangle, History, Warehouse } from "lucide-react";
 import { buildOrderTrail } from "@/lib/factoryScenarios";
+import OrderProofGallery from "@/components/OrderProofGallery";
 
 /** On-route walkthrough + ready order rows (extracted from ReadyDispatchPanel). */
-export default function ReadyOrderRows({ readyOrders, checkedIds, onToggle, isInvoiceFinal, invoiceFor, getCustomer, onPhoto, photoBusyId, trailFor, onTrail, flagBusyId, onCollectFlag, notifyList, notifyIdx, onNotifyIdx, onWhatsApp, onEmail, currentStop }: any) {
+export default function ReadyOrderRows({ readyOrders, checkedIds, onToggle, invoiceFor, getCustomer, onPhoto, photoBusyId, trailFor, onTrail, flagBusyId, onCollectFlag, notifyList, notifyIdx, onNotifyIdx, onWhatsApp, onEmail, currentStop }: any) {
   return (
     <>
       {/* On-route walkthrough */}
@@ -47,10 +48,10 @@ export default function ReadyOrderRows({ readyOrders, checkedIds, onToggle, isIn
             <div className="flex items-center gap-3 px-4 py-3 flex-wrap" style={{ borderBottom: trailFor === o.id ? "none" : "1px solid #18191A" }}>
               <input
                 type="checkbox"
-                checked={isInvoiceFinal(inv) ? false : checkedIds.has(o.id)}
-                disabled={isInvoiceFinal(inv)}
+                checked={checkedIds.has(o.id)}
                 onChange={() => onToggle(o.id)}
                 className="w-4 h-4 accent-[#D4A843]"
+                title="Select this order for invoice generation"
               />
               <div className="min-w-0 flex-1">
                 <div className="font-mono-data text-xs" style={{ color: "#D4A843" }}>{o.orderNumber}{isSample && <span className="ml-2 status-badge text-[10px]" style={{ backgroundColor: "rgba(212,168,67,0.15)", color: "#D4A843" }}><FlaskConical className="w-3 h-3 inline" /> SAMPLE</span>}</div>
@@ -64,7 +65,14 @@ export default function ReadyOrderRows({ readyOrders, checkedIds, onToggle, isIn
               {/* Order photo (linked to invoice) */}
               <div className="flex-shrink-0">
                 {o.dispatchPhoto ? (
-                  <img src={o.dispatchPhoto} alt="Order" className="rounded-md object-cover" style={{ width: 44, height: 44, border: "1px solid #2A2B2C" }} title="Order photo linked to invoice" />
+                  <img
+                    src={o.dispatchPhoto}
+                    alt="Order"
+                    onClick={() => window.open(o.dispatchPhoto, "_blank")}
+                    className="rounded-md object-cover cursor-pointer"
+                    style={{ width: 44, height: 44, border: "1px solid #2A2B2C" }}
+                    title="Order photo — click to open full size (save / copy)"
+                  />
                 ) : (
                   <button
                     type="button"
@@ -113,6 +121,7 @@ export default function ReadyOrderRows({ readyOrders, checkedIds, onToggle, isIn
                     </div>
                   ))}
                 </div>
+                <OrderProofGallery order={o} />
               </div>
             )}
             </div>

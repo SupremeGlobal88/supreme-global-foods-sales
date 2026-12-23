@@ -1,9 +1,12 @@
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import { trpc } from "@/providers/trpc";
 import { useAuth } from "@/hooks/useAuth";
 import { reloadFromStorage } from "@/lib/dataService";
 import { pushOrder } from "@/lib/firebaseSync";
-import { Package, CheckCircle, MapPin, Calendar } from "lucide-react";
+import { Package, CheckCircle, MapPin, Calendar, AlertTriangle, Ban, RotateCcw } from "lucide-react";
+import {
+  needsPickerConfirm, ensureFactoryCancelFlag, confirmFactoryReturn,
+} from "@/lib/factoryCancel";
 
 /**
  * PHASE 2 — DIGITAL PICKING VIEW (factory floor)
@@ -45,6 +48,49 @@ export default function PickingView() {
 
   function getCustomer(order: any) {
     return (customers || []).find((c: any) => c.id == order.customerId);
+  }
+
+  // SCENARIO 2 — orders cancelled after picking started: stock was restored
+  // and the invoice cancelled by the office, but the script requires the
+  // picker to PHYSICALLY confirm the picked items went back to the barrels.
+  // The factoryCancel flag is attached lazily (first time seen here) so the
+  // office-side cancel code stays untouched.
+  const [cancelFlags, setCancelFlags] = useState<Record<string, boolean>>({});
+  const [confirmedReturns, setConfirmedReturns] = useState<Set<any>>(new Set());
+  const [returnBusyId, setReturnBusyId] = useState<any | null>(null);
+  useEffect(() => {
+    let live = true;
+    (async () => {
+      const flags: Record<string, boolean> = {};
+      for (const o of (orders || []) as any[]) {
+        if (needsPickerConfirm(o)) flags[String(o.id)] = await ensureFactoryCancelFlag(o);
+      }
+      if (live) setCancelFlags(flags);
+    })();
+    return () => { live = false; };
+  }, [orders]);
+
+  const cancelledPending = ((orders || []) as any[]).filter(
+    (o: any) =>
+      cancelFlags[String(o.id)] === true &&
+      !confirmedReturns.has(o.id) &&
+      !(o.factoryCancel && o.factoryCancel.pickerConfirmedAt)
+  );
+
+  async function handleReturnConfirm(order: any) {
+    if (!confirm(`Confirm all picked items for ${order.orderNumber} are physically back in the barrels?`)) return;
+    setReturnBusyId(order.id);
+    const ok = await confirmFactoryReturn(order.id, user?.name || "");
+    setReturnBusyId(null);
+    if (ok) {
+      setConfirmedReturns((prev) => new Set(prev).add(order.id));
+      try { await utils.stock.search.invalidate(); } catch {}
+      try { await utils.stock.list.invalidate(); } catch {}
+      try { await utils.order.list.invalidate(); } catch {}
+      alert("Return confirmed. The stock is back in the barrels.");
+    } else {
+      alert("Could not confirm the return — please try again.");
+    }
   }
 
   /** Toggle one item's picked flag. Writes to the orders store and pushes the
@@ -111,7 +157,7 @@ export default function PickingView() {
         </p>
       </div>
 
-      {pickingOrders.length === 0 && (
+      {pickingOrders.length === 0 && cancelledPending.length === 0 && (
         <div className="card-surface p-10 text-center">
           <CheckCircle className="w-10 h-10 mx-auto mb-3" style={{ color: "#4ADE80" }} />
           <div className="font-display font-semibold text-white text-lg">All clear</div>
@@ -119,9 +165,65 @@ export default function PickingView() {
         </div>
       )}
 
+      {/* SCENARIO 2 — RED banner: cancelled orders, return picked stock to barrels */}
+      {cancelledPending.length > 0 && (
+        <div className="card-surface overflow-hidden" style={{ border: "2px solid #EF4444" }}>
+          <div className="p-4" style={{ backgroundColor: "rgba(239,68,68,0.08)", borderBottom: "1px solid rgba(239,68,68,0.35)" }}>
+            <div className="flex items-center gap-2 font-body font-semibold text-sm" style={{ color: "#EF4444" }}>
+              <Ban className="w-4 h-4" /> ORDER CANCELLED BY THE OFFICE — RETURN STOCK TO BARRELS ({cancelledPending.length})
+            </div>
+            <div className="text-[10px] font-body mt-1" style={{ color: "#EF4444", opacity: 0.85 }}>
+              These orders were cancelled while they were being picked. Physically return every item below to the barrels, then tap confirm. Stock and the invoice were already handled by the office — this confirms the goods came back.
+            </div>
+          </div>
+          {cancelledPending.map((order: any) => {
+            const fc = order.factoryCancel;
+            const customer = getCustomer(order);
+            const items = (fc && fc.items && fc.items.length > 0 ? fc.items : order.items) || [];
+            const busy = returnBusyId === order.id;
+            return (
+              <div key={order.id} className="px-4 py-3" style={{ borderBottom: "1px solid #18191A", backgroundColor: "rgba(239,68,68,0.03)" }}>
+                <div className="flex items-start justify-between gap-3 flex-wrap">
+                  <div className="min-w-0">
+                    <div className="font-mono-data text-sm" style={{ color: "#EF4444" }}>{order.orderNumber}</div>
+                    <div className="font-body font-semibold text-white">{customer?.name || order.customerName || "N/A"}</div>
+                    <div className="text-[10px] text-[#8A8B8C] font-body mt-0.5">
+                      cancelled {order.updatedAt ? new Date(order.updatedAt).toLocaleString("en-ZA", { dateStyle: "medium", timeStyle: "short" }) : "—"}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => handleReturnConfirm(order)}
+                    className="btn-primary text-xs flex-shrink-0"
+                    style={{ backgroundColor: "#EF4444", opacity: busy ? 0.6 : 1 }}
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    {busy ? "Saving..." : "Confirm Returned to Barrels"}
+                  </button>
+                </div>
+                <div className="mt-2 space-y-1">
+                  {items.map((it: any, i: number) => (
+                    <div key={i} className="flex items-center justify-between text-sm py-1" style={{ borderBottom: "1px solid #18191A" }}>
+                      <span className="text-[#E8E8E9] font-body truncate">{it.productName || "Unknown"}</span>
+                      <span className="font-display font-semibold flex-shrink-0 ml-3" style={{ color: "#EF4444" }}>
+                        {it.quantity}{it.unitLabel ? ` ${it.unitLabel}` : ""}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+                <div className="mt-2 flex items-center gap-1.5 text-[10px] font-body" style={{ color: "#8A8B8C" }}>
+                  <AlertTriangle className="w-3 h-3" /> Return every item above to the barrels before confirming.
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
       {pickingOrders.map((order: any) => {
         const items = order.items || [];
-        const pickedCount = items.filter((it: any) => it.picked).length;
+        const pickedCount = items.filter((it: any) => !it.picked).length ? items.filter((it: any) => it.picked).length : items.filter((it: any) => it.picked).length;
         const allPicked = items.length > 0 && pickedCount === items.length;
         const customer = getCustomer(order);
         return (

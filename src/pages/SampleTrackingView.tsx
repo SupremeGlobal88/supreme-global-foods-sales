@@ -5,8 +5,9 @@ import { reloadFromStorage } from "@/lib/dataService";
 import { pushOrder } from "@/lib/firebaseSync";
 import {
   FlaskConical, Camera, CheckCircle, PenLine, X, MapPin,
-  LocateFixed, Package, UserCheck, AlertTriangle, Store, Handshake,
+  LocateFixed, Package, UserCheck, AlertTriangle, Store, Handshake, Undo2,
 } from "lucide-react";
+import { recordReturn, reviewHolding } from "@/lib/factoryScenarios";
 
 /**
  * SAMPLES — SEPARATE PROCESS (per Collin, 23 Dec 2026)
@@ -148,12 +149,20 @@ export default function SampleTrackingView() {
   const [geoBusy, setGeoBusy] = useState(false);
   const [geoPoint, setGeoPoint] = useState<{ lat: number; lng: number; at: string } | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+  // Q6 — returns & exchanges: returned goods go to the HOLDING AREA (never
+  // straight back to sellable) until the office reviews them.
+  const [retFor, setRetFor] = useState<any | null>(null);
+  const [retQtys, setRetQtys] = useState<Record<number, string>>({});
+  const [retReasons, setRetReasons] = useState<Record<number, string>>({});
+  const [retBusy, setRetBusy] = useState(false);
+  const [holdBusyId, setHoldBusyId] = useState<string | null>(null);
 
   const { data: orders } = trpc.order.list.useQuery(undefined, {
     refetchInterval: 5000,
     refetchOnMount: "always",
   });
   const { data: customers } = trpc.customer.search.useQuery({ query: " " });
+  const { data: products } = trpc.stock.list.useQuery();
 
   const all = (orders || []) as any[];
   // Awaiting collection at the factory: sample orders the office has moved to Ready.
@@ -184,8 +193,75 @@ export default function SampleTrackingView() {
     .sort((a: any, b: any) => new Date(b.customerCollectionAt).getTime() - new Date(a.customerCollectionAt).getTime())
     .slice(0, 20);
 
+  // Q6 — RETURNS & EXCHANGES: recently delivered/collected regular orders a
+  // customer can bring goods back against, and the holding area for review.
+  const RETURN_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
+  const returnableOrders = all
+    .filter((o: any) => o.orderType !== "sample" && o.orderType !== "quote" && o.status === "delivered"
+      && o.deliveredAt && (Date.now() - new Date(o.deliveredAt).getTime()) < RETURN_WINDOW_MS)
+    .sort((a: any, b: any) => new Date(b.deliveredAt).getTime() - new Date(a.deliveredAt).getTime())
+    .slice(0, 15);
+  const recentReturns = all
+    .filter((o: any) => (o.returns || []).length > 0)
+    .sort((a: any, b: any) => {
+      const ra = (a.returns || []).slice(-1)[0];
+      const rb = (b.returns || []).slice(-1)[0];
+      return new Date(rb?.at || 0).getTime() - new Date(ra?.at || 0).getTime();
+    })
+    .slice(0, 10);
+  const holdingProducts = ((products || []) as any[]).filter((p: any) => Number(p.holdingQty) > 0);
+
   function getCustomer(order: any) {
     return (customers || []).find((c: any) => c.id == order.customerId);
+  }
+
+  function openReturn(order: any) {
+    const q: Record<number, string> = {};
+    const r: Record<number, string> = {};
+    (order.items || []).forEach((it: any, i: number) => { q[i] = ""; r[i] = ""; });
+    setRetQtys(q);
+    setRetReasons(r);
+    setRetFor(retFor === order.id ? null : order.id);
+  }
+
+  async function handleReturnSave(order: any) {
+    const items = Object.entries(retQtys)
+      .filter(([, v]) => v !== "" && Number(v) > 0)
+      .map(([i, v]) => ({ itemIndex: Number(i), qty: Number(v), reason: (retReasons[Number(i)] || "").trim() }));
+    if (items.length === 0) { alert("Enter a return quantity for at least one item."); return; }
+    const summary = items.map((it) => {
+      const src = (order.items || [])[it.itemIndex];
+      return `• ${it.qty}${src?.unitLabel ? " " + src.unitLabel : ""} ${src?.productName || "item"}`;
+    }).join("\n");
+    if (!confirm(`Record this return on ${order.orderNumber}?\n\n${summary}\n\nGoods go to the HOLDING AREA (not sellable yet) and a credit note is issued automatically.`)) return;
+    setRetBusy(true);
+    const res = await recordReturn(order.id, items, user?.name || "office");
+    setRetBusy(false);
+    if (res.ok) {
+      setRetFor(null);
+      try { await utils.order.list.invalidate(); } catch {}
+      try { await utils.stock.list.invalidate(); } catch {}
+      try { await utils.invoice.list.invalidate(); } catch {}
+    }
+    alert(res.message);
+  }
+
+  async function handleHoldingReview(prod: any, action: "to_sellable" | "discard") {
+    const units = Number(prod.holdingQty) || 0;
+    if (units <= 0) return;
+    const msg = action === "to_sellable"
+      ? `Return ALL ${units} unit(s) of ${prod.name} to sellable stock?`
+      : `Discard ALL ${units} unit(s) of ${prod.name} from holding? This cannot be undone.`;
+    if (!confirm(msg)) return;
+    setHoldBusyId(`${prod.id}:${action}`);
+    const ok = await reviewHolding(prod.id, units, action, user?.name || "office");
+    setHoldBusyId(null);
+    if (ok) {
+      try { await utils.stock.list.invalidate(); } catch {}
+      try { await utils.stock.search.invalidate(); } catch {}
+    } else {
+      alert("Could not update the holding area — please try again.");
+    }
   }
 
   function resetCollect() {
@@ -657,6 +733,156 @@ export default function SampleTrackingView() {
                   collected {order.customerCollectionAt ? new Date(order.customerCollectionAt).toLocaleString("en-ZA", { dateStyle: "short", timeStyle: "short" }) : "—"}
                   <br />by {user?.name || "—"}
                 </span>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Q6 — HOLDING AREA: returned goods awaiting office review */}
+      {holdingProducts.length > 0 && (
+        <div className="card-surface overflow-hidden" style={{ borderLeft: "4px solid #EF4444" }}>
+          <div className="p-4" style={{ backgroundColor: "rgba(239,68,68,0.06)", borderBottom: "1px solid #18191A" }}>
+            <div className="font-body font-semibold text-sm flex items-center gap-2" style={{ color: "#EF4444" }}>
+              <AlertTriangle className="w-4 h-4" /> Holding area — returned goods NOT back in stock ({holdingProducts.length})
+            </div>
+            <div className="text-[10px] font-body mt-1" style={{ color: "#8A8B8C" }}>
+              These units came back from a customer. Inspect them, then return to sellable stock or discard. They do not count as available stock until you do.
+            </div>
+          </div>
+          {holdingProducts.map((prod: any) => (
+            <div key={prod.id} className="px-4 py-3 flex items-center gap-3 flex-wrap" style={{ borderBottom: "1px solid #18191A" }}>
+              <div className="min-w-0 flex-1">
+                <div className="font-body font-semibold text-white text-sm truncate">{prod.name || "Unknown product"}</div>
+                <div className="text-[10px] text-[#8A8B8C] font-mono-data">{Number(prod.holdingQty).toLocaleString("en-ZA")} unit(s) in holding · sellable: {Number(prod.quantity || 0).toLocaleString("en-ZA")}</div>
+              </div>
+              <button
+                type="button"
+                disabled={holdBusyId !== null}
+                onClick={() => handleHoldingReview(prod, "to_sellable")}
+                className="btn-primary text-xs flex-shrink-0"
+                style={{ opacity: holdBusyId === `${prod.id}:to_sellable` ? 0.6 : 1 }}
+              >
+                <CheckCircle className="w-3 h-3" />
+                {holdBusyId === `${prod.id}:to_sellable` ? "Saving..." : "Back to sellable"}
+              </button>
+              <button
+                type="button"
+                disabled={holdBusyId !== null}
+                onClick={() => handleHoldingReview(prod, "discard")}
+                className="btn-secondary text-xs flex-shrink-0"
+                style={{ borderColor: "rgba(239,68,68,0.35)", color: "#EF4444", opacity: holdBusyId === `${prod.id}:discard` ? 0.6 : 1 }}
+              >
+                <X className="w-3 h-3" />
+                {holdBusyId === `${prod.id}:discard` ? "Saving..." : "Discard"}
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Q6 — RETURNS & EXCHANGES: record a return against a recent order */}
+      {returnableOrders.length > 0 && (
+        <div className="card-surface overflow-hidden">
+          <div className="p-4" style={{ borderBottom: "1px solid #18191A" }}>
+            <div className="font-body font-semibold text-white text-sm flex items-center gap-2">
+              <Undo2 className="w-4 h-4" style={{ color: "#4ADE80" }} /> Returns &amp; exchanges — recent delivered orders ({returnableOrders.length})
+            </div>
+            <div className="text-[10px] font-body mt-1" style={{ color: "#8A8B8C" }}>
+              Customer brought goods back? Record it against the order — goods go to the holding area and a credit note is issued automatically.
+            </div>
+          </div>
+          {returnableOrders.map((order: any) => {
+            const customer = getCustomer(order);
+            const isActive = retFor === order.id;
+            const lastReturn = (order.returns || []).slice(-1)[0];
+            return (
+              <div key={order.id} className="px-4 py-3" style={{ borderBottom: "1px solid #18191A" }}>
+                <div className="flex items-start justify-between gap-3 flex-wrap">
+                  <div className="min-w-0">
+                    <div className="font-mono-data text-sm" style={{ color: "#D4A843" }}>{order.orderNumber}</div>
+                    <div className="font-body font-semibold text-white">{customer?.name || order.customerName || "N/A"}</div>
+                    <div className="text-[10px] text-[#8A8B8C] font-body mt-0.5">
+                      delivered {order.deliveredAt ? new Date(order.deliveredAt).toLocaleString("en-ZA", { dateStyle: "short", timeStyle: "short" }) : "—"}
+                      {lastReturn ? ` · last return ${new Date(lastReturn.at).toLocaleString("en-ZA", { dateStyle: "short", timeStyle: "short" })} (${lastReturn.creditNoteNumber || "no credit note"})` : ""}
+                    </div>
+                  </div>
+                  {!isActive ? (
+                    <button type="button" onClick={() => openReturn(order)} className="btn-secondary text-xs flex-shrink-0" style={{ borderColor: "rgba(74,222,128,0.3)", color: "#4ADE80" }}>
+                      <Undo2 className="w-3 h-3" /> Record return
+                    </button>
+                  ) : (
+                    <button type="button" onClick={() => setRetFor(null)} className="btn-secondary text-xs flex-shrink-0"><X className="w-3 h-3" /> Close</button>
+                  )}
+                </div>
+                {isActive && (
+                  <div className="mt-3 space-y-2 p-3 rounded-lg" style={{ backgroundColor: "#0A0A0B", border: "1px solid #222324" }}>
+                    {(order.items || []).map((it: any, i: number) => (
+                      <div key={i} className="flex items-center gap-3 flex-wrap">
+                        <span className="flex-1 min-w-0 text-xs font-body truncate" style={{ color: "#E8E8E9" }}>{it.productName || "Unknown"}</span>
+                        <span className="text-[10px] font-mono-data text-[#8A8B8C] flex-shrink-0">delivered {it.quantity}{it.unitLabel ? ` ${it.unitLabel}` : ""}</span>
+                        <input
+                          type="number"
+                          min={0}
+                          max={it.quantity}
+                          value={retQtys[i] ?? ""}
+                          onChange={(e) => setRetQtys((p) => ({ ...p, [i]: e.target.value }))}
+                          placeholder="return qty"
+                          className="input-field w-24 flex-shrink-0 text-right"
+                          style={{ fontSize: "0.8rem", padding: "5px 8px" }}
+                        />
+                        <input
+                          type="text"
+                          value={retReasons[i] ?? ""}
+                          onChange={(e) => setRetReasons((p) => ({ ...p, [i]: e.target.value }))}
+                          placeholder="reason (e.g. damaged / wrong item)"
+                          className="input-field flex-1 min-w-40"
+                          style={{ fontSize: "0.8rem", padding: "5px 8px" }}
+                        />
+                      </div>
+                    ))}
+                    <div className="flex gap-2 pt-1">
+                      <button type="button" disabled={retBusy} onClick={() => handleReturnSave(order)} className="btn-primary text-xs" style={{ opacity: retBusy ? 0.6 : 1 }}>
+                        <CheckCircle className="w-3 h-3" />
+                        {retBusy ? "Saving..." : "Record Return — goods to holding + credit note"}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Q6 — recent returns trail */}
+      {recentReturns.length > 0 && (
+        <div className="card-surface overflow-hidden">
+          <div className="p-4" style={{ borderBottom: "1px solid #18191A" }}>
+            <div className="font-body font-semibold text-white text-sm flex items-center gap-2">
+              <Undo2 className="w-4 h-4" style={{ color: "#8A8B8C" }} /> Recent returns
+            </div>
+          </div>
+          {recentReturns.map((order: any) => {
+            const customer = getCustomer(order);
+            const lastReturn = (order.returns || []).slice(-1)[0];
+            return (
+              <div key={order.id} className="px-4 py-2.5" style={{ borderBottom: "1px solid #18191A" }}>
+                <div className="flex items-start justify-between gap-3 flex-wrap">
+                  <div className="min-w-0">
+                    <span className="font-mono-data text-xs" style={{ color: "#D4A843" }}>{order.orderNumber}</span>
+                    <span className="text-[#8A8B8C] font-body text-xs ml-2">{customer?.name || order.customerName || "N/A"}</span>
+                    {(lastReturn?.items || []).map((rit: any, ri: number) => (
+                      <div key={ri} className="text-[10px] text-[#8A8B8C] font-body mt-0.5">
+                        ↩ {rit.qty}{rit.unitLabel ? ` ${rit.unitLabel}` : ""} {rit.productName} — {rit.reason}
+                      </div>
+                    ))}
+                  </div>
+                  <span className="text-[10px] text-[#8A8B8C] font-body flex-shrink-0 ml-2 text-right">
+                    {lastReturn?.at ? new Date(lastReturn.at).toLocaleString("en-ZA", { dateStyle: "short", timeStyle: "short" }) : "—"}
+                    <br />credit note {lastReturn?.creditNoteNumber || "—"} by {lastReturn?.by || "—"}
+                  </span>
+                </div>
               </div>
             );
           })}

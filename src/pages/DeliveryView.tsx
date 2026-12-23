@@ -189,6 +189,10 @@ export default function DeliveryView() {
   const [sealNumber, setSealNumber] = useState("");
   const [sealPhoto, setSealPhoto] = useState<string | null>(null);
   const [sealBusy, setSealBusy] = useState(false);
+  // v2.14.5 — COD payment method at the door: the customer pays CASH (seal the
+  // money bag) OR by EFT (no cash changes hands; office allocates the EFT to the
+  // invoice when it reflects). Driver picks before confirming.
+  const [codPayMethod, setCodPayMethod] = useState<"cash" | "eft">("cash");
   const fileRef = useRef<HTMLInputElement>(null);
   const sealFileRef = useRef<HTMLInputElement>(null);
 
@@ -303,6 +307,7 @@ export default function DeliveryView() {
     setIssueType("");
     setSealNumber("");
     setSealPhoto(null);
+    setCodPayMethod("cash");
   }
 
   async function handleSealPhoto(file: File | undefined) {
@@ -326,7 +331,8 @@ export default function DeliveryView() {
     if (!signature) { alert("Please get the customer's signature first."); return; }
     // CLUSTER 4 — COD stops need the sealed-bag proof before confirming
     const isCodStop = order.paymentTerms === "cod" && order.orderType !== "sample";
-    if (isCodStop) {
+    // v2.14.5 — EFT COD: no bag is sealed; the office allocates the EFT later.
+    if (isCodStop && codPayMethod === "cash") {
       if (!/^[0-9]{6}$/.test(sealNumber)) { alert("Enter the 6-digit seal number the customer sealed the bag with."); return; }
       if (!sealPhoto) { alert("Take a photo of the sealed money bag before confirming."); return; }
     }
@@ -350,10 +356,14 @@ export default function DeliveryView() {
         // CLUSTER 3 — check-in GEO + issue captured at the door (audit trail)
         deliveryCheckIn: checkedIn || null,
         deliveryIssue: issueType || null,
-        // CLUSTER 4 — sealed money bag (COD): admin opens & counts back at office
-        cashSeal: isCodStop
+        // CLUSTER 4 — sealed money bag (COD cash): admin opens & counts back at
+        // office. v2.14.5 — EFT COD records the method instead; no bag, and the
+        // order never appears in the Cash Up bag queue (it only lists orders with
+        // cashSeal.status === "sealed").
+        cashSeal: isCodStop && codPayMethod === "cash"
           ? { sealNumber, sealPhoto, expected: Number(order.total || 0), at: nowIso, by: user?.name || "", status: "sealed" }
           : (allOrders[idx].cashSeal || null),
+        codPaymentMethod: isCodStop ? codPayMethod : (allOrders[idx].codPaymentMethod || null),
         updatedAt: nowIso,
       };
       setStorageItem("sgf_orders", JSON.stringify(allOrders));
@@ -489,7 +499,7 @@ export default function DeliveryView() {
       `Hi ${(deliveryNotice.customer?.name || o.customerName || "there").split(" ")[0]},`,
       ``,
       `Your Supreme Global Foods order ${o.orderNumber}${inv ? ` (invoice ${inv.invoiceNumber})` : ""} was delivered and signed for at ${new Date(o.deliveredAt).toLocaleTimeString("en-ZA", { hour: "2-digit", minute: "2-digit" })}.`,
-      o.paymentTerms === "cod" && o.orderType !== "sample" ? `Amount: R ${Number(o.total || 0).toLocaleString("en-ZA", { minimumFractionDigits: 2 })} (COD — received).` : "",
+      o.paymentTerms === "cod" && o.orderType !== "sample" ? `Amount: R ${Number(o.total || 0).toLocaleString("en-ZA", { minimumFractionDigits: 2 })} (COD — ${o.codPaymentMethod === "eft" ? "customer will pay by EFT" : "received"}).` : "",
       ``,
       `Thank you for your business.`,
       `— Supreme Global Foods`,
@@ -742,8 +752,33 @@ export default function DeliveryView() {
                       {isCod && !isSample && (
                         <div className="p-3 rounded-lg space-y-3" style={{ backgroundColor: "rgba(212,168,67,0.05)", border: "1px solid rgba(212,168,67,0.3)" }}>
                           <div className="text-xs font-body font-semibold flex items-center gap-2" style={{ color: "#D4A843" }}>
-                            <Banknote className="w-3 h-3" /> CASH COLLECTION — seal the money bag
+                            <Banknote className="w-3 h-3" /> COD COLLECTION — how will the customer pay?
                           </div>
+                          {/* v2.14.5 — payment method selector: CASH (seal the bag) or EFT (no cash) */}
+                          <div className="flex gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setCodPayMethod("cash")}
+                              className="flex-1 py-2 rounded-md text-xs font-body font-semibold cursor-pointer"
+                              style={codPayMethod === "cash"
+                                ? { backgroundColor: "rgba(212,168,67,0.2)", border: "1px solid #D4A843", color: "#D4A843" }
+                                : { backgroundColor: "transparent", border: "1px solid #2A2B2C", color: "#8A8B8C" }}
+                            >
+                              Cash — seal bag
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setCodPayMethod("eft")}
+                              className="flex-1 py-2 rounded-md text-xs font-body font-semibold cursor-pointer"
+                              style={codPayMethod === "eft"
+                                ? { backgroundColor: "rgba(59,130,246,0.18)", border: "1px solid #3B82F6", color: "#3B82F6" }
+                                : { backgroundColor: "transparent", border: "1px solid #2A2B2C", color: "#8A8B8C" }}
+                            >
+                              Customer pays EFT
+                            </button>
+                          </div>
+                          {codPayMethod === "cash" ? (
+                          <>
                           <div>
                             <label className="label-text block mb-1.5">Seal number on the bag (6 digits, from the customer)</label>
                             <input
@@ -793,6 +828,15 @@ export default function DeliveryView() {
                           <div className="text-[10px] text-[#8A8B8C] font-body">
                             The office opens the seal, counts the cash and allocates it to the invoice — the customer gets an automatic receipt.
                           </div>
+                          </>
+                          ) : (
+                          <div className="p-2.5 rounded-md" style={{ backgroundColor: "rgba(59,130,246,0.06)", border: "1px solid rgba(59,130,246,0.25)" }}>
+                            <div className="text-[11px] font-body font-semibold mb-1" style={{ color: "#3B82F6" }}>No cash collected — customer pays by EFT</div>
+                            <div className="text-[10px] text-[#8A8B8C] font-body leading-relaxed">
+                              The customer EFTs R {Number(order.total || 0).toLocaleString("en-ZA", { minimumFractionDigits: 2 })} (banking details are on the invoice). When the payment reflects, the office allocates it to the invoice — nothing to seal or carry on this stop.
+                            </div>
+                          </div>
+                          )}
                         </div>
                       )}
 

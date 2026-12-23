@@ -2,7 +2,7 @@ import { useState, useRef, useEffect } from "react";
 import { trpc } from "@/providers/trpc";
 import { useAuth } from "@/hooks/useAuth";
 import { reloadFromStorage } from "@/lib/dataService";
-import { pushOrder } from "@/lib/firebaseSync";
+import { pushOrder, uploadOrderPhoto } from "@/lib/firebaseSync";
 import { recordDeliveryException, recordDoorReturn } from "@/lib/factoryScenarios";
 import {
   Truck, CheckCircle, MapPin, Phone, Camera, X, PenLine,
@@ -281,7 +281,10 @@ export default function DeliveryView() {
     setPhotoBusy(true);
     try {
       const dataUrl = await compressImage(file);
-      setPhotos((prev) => [...prev, dataUrl]);
+      // Upload to Firebase Storage when available; keep the compressed
+      // dataUrl as fallback so the flow never breaks.
+      const url = await uploadOrderPhoto(activeId, "delivery", dataUrl);
+      setPhotos((prev) => [...prev, url || dataUrl]);
     } catch (e: any) {
       alert("Could not read that photo: " + (e?.message || "unknown error"));
     } finally {
@@ -305,7 +308,9 @@ export default function DeliveryView() {
     if (!file) return;
     setSealBusy(true);
     try {
-      setSealPhoto(await compressImage(file));
+      const dataUrl = await compressImage(file);
+      const url = await uploadOrderPhoto(activeId, "seal", dataUrl);
+      setSealPhoto(url || dataUrl);
     } catch (e: any) {
       alert("Could not read that photo: " + (e?.message || "unknown error"));
     } finally {
@@ -379,10 +384,12 @@ export default function DeliveryView() {
     const typeLabel = { short: "Short delivery", damaged: "Damaged goods", refused: "Delivery refused", partial: "Partial delivery", other: "Other issue" }[issueType] || "Issue";
     if (!confirm(`Report ${typeLabel} on ${order.orderNumber}? The order will leave your trip sheet and go to the office to resolve.`)) return;
     setExceptionBusy(true);
+    // Upload the delivery photos to Storage; keep each dataUrl as fallback.
+    const photoUrls = await Promise.all((photos || []).map((p: string) => uploadOrderPhoto(order.id, "exception", p)));
     const res = await recordDeliveryException(order.id, {
       type: issueType,
       note: note || "",
-      photos: photos || [],
+      photos: photoUrls.map((u, i) => u || photos[i]),
       checkIn: checkedIn || null,
     }, user?.name || "driver");
     setExceptionBusy(false);
@@ -414,7 +421,9 @@ export default function DeliveryView() {
     if (!file) return;
     setRetPhotoBusy(true);
     try {
-      setRetPhoto(await compressImage(file));
+      const dataUrl = await compressImage(file);
+      const url = await uploadOrderPhoto(activeId, "doorReturn", dataUrl);
+      setRetPhoto(url || dataUrl);
     } catch (e: any) {
       alert("Could not read that photo: " + (e?.message || "unknown error"));
     } finally {

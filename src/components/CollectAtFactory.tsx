@@ -4,6 +4,7 @@ import { reloadFromStorage } from "@/lib/dataService";
 import { pushOrder } from "@/lib/firebaseSync";
 import { Camera, CheckCircle, Pencil, Warehouse, X } from "lucide-react";
 import SendInvoiceBox from "@/components/SendInvoiceBox";
+import { openPhotoViewer } from "@/lib/photoViewer";
 
 /**
  * COLLECT AT FACTORY (v2.14.0) — ready orders the customer collects at the
@@ -236,7 +237,7 @@ export default function CollectAtFactorySection({ orders, getCustomer, invoiceFo
             <input ref={collectPhotoRef} type="file" accept="image/*" capture="environment" className="hidden" onChange={(e) => handleCollectPhoto(e.target.files?.[0])} />
             {collectPhoto && (
               <div className="mt-3">
-                <img src={collectPhoto} alt="Collection" onClick={() => window.open(collectPhoto, "_blank")} className="rounded-md object-cover w-full cursor-pointer" style={{ maxHeight: 160, border: "1px solid #2A2B2C" }} title="Click to open full size" />
+                <img src={collectPhoto} alt="Collection" onClick={() => openPhotoViewer(collectPhoto, "Collection photo")} className="rounded-md object-cover w-full cursor-pointer" style={{ maxHeight: 160, border: "1px solid #2A2B2C" }} title="Click to open full size" />
               </div>
             )}
             <div className="flex gap-2 mt-4">

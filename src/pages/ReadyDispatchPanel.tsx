@@ -1,29 +1,24 @@
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef } from "react";
 import { trpc } from "@/providers/trpc";
-import { reloadFromStorage, generateInvoiceForOrder, dataService } from "@/lib/dataService";
-import { pushOrder, uploadOrderPhoto } from "@/lib/firebaseSync";
-import { getStorageItem, setStorageItem } from "@/lib/compressedStorage";
+import { reloadFromStorage } from "@/lib/dataService";
+import { pushOrder } from "@/lib/firebaseSync";
 import { useAuth } from "@/hooks/useAuth";
-import { confirmAmendment, reviewShortStockReport, buildOrderTrail, resolveDeliveryException, reviewDoorReturn } from "@/lib/factoryScenarios";
-import {
-  Camera, CheckCircle, FileText, FlaskConical, MessageCircle, Mail,
-  Navigation, X, AlertTriangle, Truck, Pencil, History, RotateCcw, Ban, Warehouse,
-} from "lucide-react";
+import { Truck, FileText, Navigation } from "lucide-react";
+import { printTripSheet, notifyWhatsApp, notifyEmail } from "@/lib/dispatchNotify";
+import { useQueueHandlers } from "@/components/dispatch/useQueueHandlers";
+import { useInvoiceActions } from "@/components/dispatch/useInvoiceActions";
+import ExceptionQueues from "@/components/dispatch/ExceptionQueues";
+import AmendmentQueues from "@/components/dispatch/AmendmentQueues";
+import ReadyOrderRows from "@/components/dispatch/ReadyOrderRows";
 import CollectAtFactorySection from "@/components/CollectAtFactory";
 
 /**
  * CLUSTER 3 (TAB3) — READY FOR DELIVERY: INVOICING & DISPATCH
- * The script flow for orders in Ready:
- *  1. ADMIN selects the orders going out today (checkboxes).
- *  2. ADMIN takes a picture of each customer order — the photo is linked to
- *     the SGF/RC invoice generated for that order (dispatchPhoto on order +
- *     stamped onto the invoice record).
- *  3. Generate Invoices — creates SGF/RC invoices through the app's normal
- *     invoice engine (unchanged accounting rules) and pushes to Firebase.
- *  4. Notify customers — "on route" WhatsApp/Email walkthrough, one stop at a
- *     time (Q9 walkthrough), so every customer knows their delivery is coming.
- * Cluster 4 (COD seals): COD stops show the sealed-bag instruction in the
- * notify text and the trip sheet notes.
+ * Sections live in src/components/dispatch/* (kept small enough to maintain);
+ * this file wires state, data and the invoice/photo/queue actions together.
+ * v2.14.0 — collect-at-factory: orders flagged collectionMethod
+ * "customer_collect" stay off the trip sheet; the customer collects at the
+ * factory and signs on collection (CollectAtFactorySection below the rows).
  */
 
 export default function ReadyDispatchPanel() {
@@ -31,12 +26,7 @@ export default function ReadyDispatchPanel() {
   const { user } = useAuth();
   const [checkedIds, setCheckedIds] = useState<Set<any>>(new Set());
   const [notifyIdx, setNotifyIdx] = useState<number | null>(null);
-  const [invBusy, setInvBusy] = useState(false);
-  const [photoBusyId, setPhotoBusyId] = useState<any | null>(null);
-  const [amendBusyId, setAmendBusyId] = useState<any | null>(null);
-  const [shortBusyId, setShortBusyId] = useState<any | null>(null);
   const [trailFor, setTrailFor] = useState<any | null>(null);
-  const [exceptionBusyId, setExceptionBusyId] = useState<any | null>(null);
   const photoFileRef = useRef<HTMLInputElement>(null);
   const photoTargetRef = useRef<any>(null);
 
@@ -48,9 +38,8 @@ export default function ReadyDispatchPanel() {
   const { data: invoices } = trpc.invoice.list.useQuery();
 
   const all = (orders || []) as any[];
-  // Samples are collected by the sales rep at the factory (Samples tab) —
-  // never dispatched. Customer-collect orders are handed over at the factory
-  // too — they stay off the dispatch board and the driver's trip sheet.
+  // Samples are collected at the factory — never dispatched. Collect-at-factory
+  // orders are handed over at the factory too — off the board and trip sheet.
   const readyOrders = all
     .filter((o: any) => o.orderType !== "quote" && o.orderType !== "sample" && o.collectionMethod !== "customer_collect" && o.status === "ready")
     .sort((a: any, b: any) => {
@@ -59,9 +48,6 @@ export default function ReadyDispatchPanel() {
       if (da !== db) return da - db;
       return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
     });
-  // COLLECT AT FACTORY: ready orders the customer collects themselves. They never
-  // go on the trip sheet; the office/factory records the collection (signature +
-  // optional photo) in the section below the dispatch list.
   const collectOrders = all
     .filter((o: any) => o.orderType !== "quote" && o.orderType !== "sample" && o.collectionMethod === "customer_collect" && (o.status === "ready" || o.status === "delivering"))
     .sort((a: any, b: any) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
@@ -95,19 +81,19 @@ export default function ReadyDispatchPanel() {
     }
   }
 
+
   function getCustomer(id: any) {
     return (customers || []).find((c: any) => c.id == id);
   }
   function invoiceFor(orderId: any) {
     return (invoices || []).find((inv: any) => inv.orderId == orderId && inv.status !== "cancelled");
   }
-  // Draft invoices still block "Generate Invoices" (they exist) but the office
-  // may still want to view/print or re-finalize them — so only lock the
-  // checkbox once an invoice has actually been sent/finalized.
+  // Draft invoices still block "Generate Invoices" (they exist) but the office may
+  // still want to select the order — so only lock the checkbox once an invoice
+  // has actually been sent/finalized.
   function isInvoiceFinal(inv: any) {
     return !!inv && ["sent", "paid", "partial"].includes(inv.status);
   }
-
   function toggleChecked(id: any) {
     setCheckedIds((prev) => {
       const next = new Set(prev);
@@ -116,72 +102,40 @@ export default function ReadyDispatchPanel() {
     });
   }
 
-  /** Generate SGF invoices for every selected ready order (samples excluded —
-   * samples are zero-value and invoiced at creation). Idempotent per order:
-   * if an SGF invoice already exists for the order, the invoice engine
-   * rebalance-updates it in place (new totals from the order's current items)
-   * instead of creating a second one. */
-  async function generateInvoices() {
-    if (checkedIds.size === 0) { alert("Select at least one order first."); return; }
-    // Draft invoices are included: the invoice engine rebalance-updates an
-    // existing draft in place instead of duplicating it, so the office can
-    // finalize a draft straight from here. Only FINAL invoices are skipped.
-    const targets = readyOrders.filter((o: any) => checkedIds.has(o.id) && !isInvoiceFinal(invoiceFor(o.id)));
-    if (targets.length === 0) { alert("Every selected order already has a final invoice."); return; }
-    setInvBusy(true);
-    try {
-      for (const order of targets) {
-        await generateInvoiceForOrder(order.id, { issueOnGenerate: true });
-        try { await utils.invoice.list.invalidate(); } catch {}
-        try { await utils.order.list.invalidate(); } catch {}
-      }
-      setCheckedIds(new Set());
-    } catch (e: any) {
-      console.warn("[Dispatch] invoice generation:", e?.message);
-      alert("One or more invoices failed — check the Invoices page for what was created.");
-    } finally {
-      setInvBusy(false);
-    }
-  }
+  const notifyList = readyOrders.filter((o: any) => invoiceFor(o.id));
+  const currentStop = notifyIdx !== null ? notifyList[notifyIdx] : null;
 
-  async function handlePhoto(file: File | undefined) {
-    const order = photoTargetRef.current;
-    if (!file || !order) return;
-    setPhotoBusyId(order.id);
-    try {
-      const reader = new FileReader();
-      const dataUrl = await new Promise<string>((res, rej) => {
-        reader.onload = () => res(reader.result as string);
-        reader.onerror = rej;
-        reader.readAsDataURL(file);
-      });
-      // Downscale the image to keep the record light
-      const img = new Image();
-      await new Promise((res, rej) => { img.onload = res; img.onerror = rej; img.src = dataUrl; });
-      const canvas = document.createElement("canvas");
-      const maxDim = 800;
-      const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
-      canvas.width = Math.round(img.width * scale);
-      canvas.height = Math.round(img.height * scale);
-      canvas.getContext("2d")!.drawImage(img, 0, 0, canvas.width, canvas.height);
-      const small = canvas.toDataURL("image/jpeg", 0.75);
+  const inv = useInvoiceActions({ readyOrders, checkedIds, setCheckedIds, invoiceFor, isInvoiceFinal, photoTargetRef, photoFileRef });
+  const q = useQueueHandlers(all, user);
 
-      const updated = dataService.order.getById(order.id);
-      if (updated) {
-        await uploadOrderPhoto(order.id, small);
-        await pushOrder({ ...updated, dispatchPhoto: small, updatedAt: new Date().toISOString() });
-        const inv = invoiceFor(order.id);
-        if (inv) {
-          await utils.invoice.update.mutateAsync({ id: inv.id, data: { photoUrl: small, updatedAt: new Date().toISOString() } }).catch(() => {});
-        }
-        try { await utils.order.list.invalidate(); } catch {}
-        try { reloadFromStorage(["sgf_orders"]); } catch {}
-      }
-    } catch (e: any) {
-      console.warn("[Dispatch] photo:", e?.message);
-      alert("Could not save the photo — please try again.");
-    } finally {
-      setPhotoBusyId(null);
-      if (photoFileRef.current) photoFileRef.current.value = "";
-    }
-  }
+  return (
+    <div className="space-y-6">
+      <div className="flex items-start justify-between flex-wrap gap-3">
+        <div>
+          <h1 className="font-display font-semibold text-white" style={{ fontSize: "clamp(1.8rem, 3vw, 2.5rem)", letterSpacing: "-0.03em" }}>Ready &amp; Dispatch</h1>
+          <p className="text-[#8A8B8C] font-body text-sm mt-1">Generate invoices, notify customers and print the trip sheet</p>
+        </div>
+        <div className="flex gap-2 flex-wrap">
+          <button type="button" onClick={() => printTripSheet(readyOrders, getCustomer, invoiceFor)} className="btn-secondary text-xs"><Truck className="w-3 h-3" /> Print Trip Sheet</button>
+        </div>
+      </div>
+
+      <div className="flex items-center justify-between flex-wrap gap-2">
+        <span className="text-sm text-[#8A8B8C] font-body">{readyOrders.length} order{readyOrders.length === 1 ? "" : "s"} in Ready &middot; {checkedIds.size} selected</span>
+        <div className="flex gap-2 flex-wrap">
+          {notifyList.length > 0 && (
+            <button type="button" onClick={() => setNotifyIdx(0)} className="btn-secondary text-xs"><Navigation className="w-3 h-3" /> Notify Customers — On Route ({notifyList.length})</button>
+          )}
+          <button type="button" disabled={inv.invBusy} onClick={inv.generateInvoices} className="btn-primary text-xs" style={{ opacity: inv.invBusy ? 0.6 : 1 }}>
+            <FileText className="w-3 h-3" /> {inv.invBusy ? "Generating..." : `Generate Invoices (${checkedIds.size || 0})`}
+          </button>
+        </div>
+      </div>
+      <ExceptionQueues deliveryExceptions={q.deliveryExceptions} pendingDoorReturns={q.pendingDoorReturns} canApproveReturns={q.canApproveReturns} getCustomer={getCustomer} onResolve={q.handleResolveException} onReviewReturn={q.handleReviewDoorReturn} exceptionBusyId={q.exceptionBusyId} />
+      <AmendmentQueues pendingAmendments={q.pendingAmendments} openShortReports={q.openShortReports} getCustomer={getCustomer} onConfirm={q.handleConfirmAmendment} onReviewShort={q.handleReviewShort} amendBusyId={q.amendBusyId} shortBusyId={q.shortBusyId} />
+      <ReadyOrderRows readyOrders={readyOrders} checkedIds={checkedIds} onToggle={toggleChecked} isInvoiceFinal={isInvoiceFinal} invoiceFor={invoiceFor} getCustomer={getCustomer} onPhoto={(o) => { photoTargetRef.current = o; setTimeout(() => photoFileRef.current?.click(), 50); }} photoBusyId={inv.photoBusyId} trailFor={trailFor} onTrail={setTrailFor} flagBusyId={flagBusyId} onCollectFlag={toggleCollectAtFactory} notifyList={notifyList} notifyIdx={notifyIdx} onNotifyIdx={setNotifyIdx} onWhatsApp={(o) => notifyWhatsApp(o, getCustomer, invoiceFor)} onEmail={(o) => notifyEmail(o, getCustomer, user, invoiceFor)} currentStop={currentStop} />
+      <CollectAtFactorySection orders={collectOrders} getCustomer={getCustomer} invoiceFor={invoiceFor} />
+      <input ref={photoFileRef} type="file" accept="image/*" capture="environment" className="hidden" onChange={(e) => inv.handlePhoto(e.target.files?.[0])} />
+    </div>
+  );
+}

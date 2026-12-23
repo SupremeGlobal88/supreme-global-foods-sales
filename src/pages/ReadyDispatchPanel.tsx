@@ -58,6 +58,9 @@ export default function ReadyDispatchPanel() {
       if (da !== db) return da - db;
       return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
     });
+  // COLLECT AT FACTORY: ready orders the customer collects themselves. They never
+  // go on the trip sheet; the office/factory records the collection (signature +
+  // optional photo) in the section below the dispatch list.
   const collectOrders = all
     .filter((o: any) => o.orderType !== "quote" && o.orderType !== "sample" && o.collectionMethod === "customer_collect" && (o.status === "ready" || o.status === "delivering"))
     .sort((a: any, b: any) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());

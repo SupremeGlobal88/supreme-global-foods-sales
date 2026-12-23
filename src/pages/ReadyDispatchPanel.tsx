@@ -11,6 +11,7 @@ import ExceptionQueues from "@/components/dispatch/ExceptionQueues";
 import AmendmentQueues from "@/components/dispatch/AmendmentQueues";
 import ReadyOrderRows from "@/components/dispatch/ReadyOrderRows";
 import CollectAtFactorySection from "@/components/CollectAtFactory";
+import RecentlyDeliveredSection from "@/components/dispatch/RecentlyDeliveredSection";
 
 /**
  * CLUSTER 3 (TAB3) — READY FOR DELIVERY: INVOICING & DISPATCH
@@ -51,6 +52,13 @@ export default function ReadyDispatchPanel() {
   const collectOrders = all
     .filter((o: any) => o.orderType !== "quote" && o.orderType !== "sample" && o.collectionMethod === "customer_collect" && (o.status === "ready" || o.status === "delivering"))
     .sort((a: any, b: any) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+  // v2.14.1 — orders signed for recently (driver delivery or factory collect):
+  // they land in the "Recently delivered" section with their proof photos /
+  // signatures and a send-invoice box for the customer.
+  const deliveredOrders = all
+    .filter((o: any) => o.status === "delivered" && (o.deliverySignature || o.collectionSignature || o.deliveryPhotos?.length || o.collectionPhoto || o.dispatchPhoto))
+    .sort((a: any, b: any) => new Date(b.deliveredAt || b.updatedAt || 0).getTime() - new Date(a.deliveredAt || a.updatedAt || 0).getTime())
+    .slice(0, 8);
 
   const updateOrder = trpc.order.update.useMutation();
   const [flagBusyId, setFlagBusyId] = useState<any | null>(null);
@@ -133,8 +141,9 @@ export default function ReadyDispatchPanel() {
       </div>
       <ExceptionQueues deliveryExceptions={q.deliveryExceptions} pendingDoorReturns={q.pendingDoorReturns} canApproveReturns={q.canApproveReturns} getCustomer={getCustomer} onResolve={q.handleResolveException} onReviewReturn={q.handleReviewDoorReturn} exceptionBusyId={q.exceptionBusyId} />
       <AmendmentQueues pendingAmendments={q.pendingAmendments} openShortReports={q.openShortReports} getCustomer={getCustomer} onConfirm={q.handleConfirmAmendment} onReviewShort={q.handleReviewShort} amendBusyId={q.amendBusyId} shortBusyId={q.shortBusyId} />
-      <ReadyOrderRows readyOrders={readyOrders} checkedIds={checkedIds} onToggle={toggleChecked} isInvoiceFinal={isInvoiceFinal} invoiceFor={invoiceFor} getCustomer={getCustomer} onPhoto={(o) => { photoTargetRef.current = o; setTimeout(() => photoFileRef.current?.click(), 50); }} photoBusyId={inv.photoBusyId} trailFor={trailFor} onTrail={setTrailFor} flagBusyId={flagBusyId} onCollectFlag={toggleCollectAtFactory} notifyList={notifyList} notifyIdx={notifyIdx} onNotifyIdx={setNotifyIdx} onWhatsApp={(o) => notifyWhatsApp(o, getCustomer, invoiceFor)} onEmail={(o) => notifyEmail(o, getCustomer, user, invoiceFor)} currentStop={currentStop} />
+      <ReadyOrderRows readyOrders={readyOrders} checkedIds={checkedIds} onToggle={toggleChecked} invoiceFor={invoiceFor} getCustomer={getCustomer} onPhoto={(o) => { photoTargetRef.current = o; setTimeout(() => photoFileRef.current?.click(), 50); }} photoBusyId={inv.photoBusyId} trailFor={trailFor} onTrail={setTrailFor} flagBusyId={flagBusyId} onCollectFlag={toggleCollectAtFactory} notifyList={notifyList} notifyIdx={notifyIdx} onNotifyIdx={setNotifyIdx} onWhatsApp={(o) => notifyWhatsApp(o, getCustomer, invoiceFor)} onEmail={(o) => notifyEmail(o, getCustomer, user, invoiceFor)} currentStop={currentStop} />
       <CollectAtFactorySection orders={collectOrders} getCustomer={getCustomer} invoiceFor={invoiceFor} />
+      <RecentlyDeliveredSection orders={deliveredOrders} getCustomer={getCustomer} />
       <input ref={photoFileRef} type="file" accept="image/*" capture="environment" className="hidden" onChange={(e) => inv.handlePhoto(e.target.files?.[0])} />
     </div>
   );

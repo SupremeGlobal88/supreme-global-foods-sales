@@ -9,6 +9,7 @@ import {
   Camera, CheckCircle, FileText, FlaskConical, MessageCircle, Mail,
   Navigation, X, AlertTriangle, Truck, Pencil, History, RotateCcw, Ban, Warehouse,
 } from "lucide-react";
+import CollectAtFactorySection from "@/components/CollectAtFactory";
 
 /**
  * CLUSTER 3 (TAB3) — READY FOR DELIVERY: INVOICING & DISPATCH
@@ -66,138 +67,37 @@ export default function ReadyDispatchPanel() {
     .sort((a: any, b: any) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
 
   const updateOrder = trpc.order.update.useMutation();
+  const [flagBusyId, setFlagBusyId] = useState<any | null>(null);
+
+  /** Flag (or unflag) an order as collect-at-factory. Flagged orders leave the
+   * dispatch board and the trip sheet — the customer collects at the factory
+   * and signs on collection. */
+  async function toggleCollectAtFactory(o: any) {
+    const turningOn = o.collectionMethod !== "customer_collect";
+    if (!turningOn && !window.confirm("Remove the collect-at-factory flag? The order goes back on the trip sheet.")) return;
+    setFlagBusyId(o.id);
+    try {
+      const now = new Date().toISOString();
+      const payload: any = {
+        collectionMethod: turningOn ? "customer_collect" : "delivery",
+        updatedAt: now,
+      };
+      await updateOrder.mutateAsync({ id: o.id, data: payload });
+      try { await pushOrder({ ...o, ...payload }); } catch (e: any) { console.warn("[collect-flag] push:", e?.message); }
+      try { await utils.order.list.invalidate(); } catch {}
+      try { reloadFromStorage(["sgf_orders"]); } catch {}
+      setCheckedIds((prev) => { const n = new Set(prev); n.delete(o.id); return n; });
+    } catch (e: any) {
+      console.warn("[collect-flag]:", e?.message);
+      alert("Could not update the collection method — please try again.");
+    } finally {
+      setFlagBusyId(null);
+    }
+  }
 
   function getCustomer(id: any) {
     return (customers || []).find((c: any) => c.id == id);
   }
-  const [collectingFor, setCollectingFor] = useState<any | null>(null);
-  const [collectSigData, setCollectSigData] = useState<string | null>(null);
-  const [collectPhoto, setCollectPhoto] = useState<string | null>(null);
-  const [collectBusy, setCollectBusy] = useState(false);
-  const collectSigRef = useRef<HTMLCanvasElement | null>(null);
-  const collectPhotoRef = useRef<HTMLInputElement | null>(null);
-  const collectSigDrawing = useRef(false);
-  const collectSigDirty = useRef(false);
-  const collectSigLast = useRef<{ x: number; y: number } | null>(null);
-
-  // Size the signature canvas when the modal opens
-  useEffect(() => {
-    if (!collectingFor) return;
-    const canvas = collectSigRef.current;
-    if (!canvas) return;
-    canvas.width = Math.max(320, canvas.parentElement?.clientWidth || 600);
-    canvas.height = 140;
-    const ctx = canvas.getContext("2d");
-    if (ctx) {
-      ctx.fillStyle = "#FFFFFF";
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      ctx.strokeStyle = "#111111";
-      ctx.lineWidth = 2.5;
-      ctx.lineCap = "round";
-      ctx.lineJoin = "round";
-    }
-    setCollectSigData(null);
-    setCollectPhoto(null);
-    collectSigDirty.current = false;
-    collectSigDrawing.current = false;
-    collectSigLast.current = null;
-  }, [collectingFor]);
-
-  function collectSigPos(e: any) {
-    const canvas = collectSigRef.current!;
-    const rect = canvas.getBoundingClientRect();
-    return { x: e.clientX - rect.left, y: e.clientY - rect.top };
-  }
-  function collectSigStart(e: any) {
-    collectSigDrawing.current = true;
-    collectSigDirty.current = true;
-    collectSigLast.current = collectSigPos(e);
-    (e.target as Element).setPointerCapture?.(e.pointerId);
-  }
-  function collectSigMove(e: any) {
-    if (!collectSigDrawing.current || !collectSigLast.current) return;
-    const canvas = collectSigRef.current!;
-    const ctx = canvas.getContext("2d")!;
-    const pos = collectSigPos(e);
-    ctx.beginPath();
-    ctx.moveTo(collectSigLast.current.x, collectSigLast.current.y);
-    ctx.lineTo(pos.x, pos.y);
-    ctx.stroke();
-    collectSigLast.current = pos;
-  }
-  function collectSigEnd() {
-    collectSigDrawing.current = false;
-    collectSigLast.current = null;
-    const canvas = collectSigRef.current;
-    if (canvas && collectSigDirty.current) setCollectSigData(canvas.toDataURL("image/png"));
-  }
-  function collectSigClear() {
-    const canvas = collectSigRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext("2d")!;
-    ctx.fillStyle = "#FFFFFF";
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    collectSigDirty.current = false;
-    setCollectSigData(null);
-  }
-  async function handleCollectPhoto(file: File | undefined) {
-    if (!file || !collectingFor) return;
-    setCollectBusy(true);
-    try {
-      const reader = new FileReader();
-      const dataUrl = await new Promise<string>((res, rej) => {
-        reader.onload = () => res(reader.result as string);
-        reader.onerror = rej;
-        reader.readAsDataURL(file);
-      });
-      // Downscale to keep the record light
-      const img = new Image();
-      await new Promise((res, rej) => { img.onload = res; img.onerror = rej; img.src = dataUrl; });
-      const canvas = document.createElement("canvas");
-      const maxDim = 800;
-      const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
-      canvas.width = Math.round(img.width * scale);
-      canvas.height = Math.round(img.height * scale);
-      canvas.getContext("2d")!.drawImage(img, 0, 0, canvas.width, canvas.height);
-      setCollectPhoto(canvas.toDataURL("image/jpeg", 0.75));
-    } catch (e: any) {
-      console.warn("[collect] photo:", e?.message);
-      alert("Could not read that photo — try again.");
-    } finally {
-      setCollectBusy(false);
-      if (collectPhotoRef.current) collectPhotoRef.current.value = "";
-    }
-  }
-  async function confirmCollectAtFactory() {
-    if (!collectingFor || !collectSigData) return;
-    setCollectBusy(true);
-    try {
-      const now = new Date().toISOString();
-      const payload: any = {
-        collectionSignature: collectSigData,
-        status: "delivered",
-        deliveredAt: now,
-        collectedAt: now,
-        collectionNotes: "Customer collected at factory",
-        updatedAt: now,
-      };
-      if (collectPhoto) payload.collectionPhoto = collectPhoto;
-      await updateOrder.mutateAsync({ id: collectingFor.id, data: payload });
-      try { await pushOrder({ ...collectingFor, ...payload }); } catch (e: any) { console.warn("[collect] push:", e?.message); }
-      try { await utils.order.list.invalidate(); } catch {}
-      try { reloadFromStorage(["sgf_orders"]); } catch {}
-      setCollectingFor(null);
-      setCollectSigData(null);
-      setCollectPhoto(null);
-      alert(`Collection recorded for ${collectingFor.orderNumber || "order"}. The order is now marked delivered.`);
-    } catch (e: any) {
-      console.warn("[collect] confirm:", e?.message);
-      alert("Could not record the collection — please try again.");
-    } finally {
-      setCollectBusy(false);
-    }
-  }
-
   function invoiceFor(orderId: any) {
     return (invoices || []).find((inv: any) => inv.orderId == orderId && inv.status !== "cancelled");
   }
@@ -223,12 +123,11 @@ export default function ReadyDispatchPanel() {
    * instead of creating a second one. */
   async function generateInvoices() {
     if (checkedIds.size === 0) { alert("Select at least one order first."); return; }
-    // Only orders with NO invoice at all are "new" invoice candidates.
-    // Draft invoices are intentionally excluded from re-generation — the
-    // office can view/print them from the Invoices page; re-generating a
-    // draft here would only restate the same totals.
-    const targets = readyOrders.filter((o: any) => checkedIds.has(o.id) && !invoiceFor(o.id));
-    if (targets.length === 0) { alert("Every selected order already has an invoice."); return; }
+    // Draft invoices are included: the invoice engine rebalance-updates an
+    // existing draft in place instead of duplicating it, so the office can
+    // finalize a draft straight from here. Only FINAL invoices are skipped.
+    const targets = readyOrders.filter((o: any) => checkedIds.has(o.id) && !isInvoiceFinal(invoiceFor(o.id)));
+    if (targets.length === 0) { alert("Every selected order already has a final invoice."); return; }
     setInvBusy(true);
     try {
       for (const order of targets) {
@@ -242,5 +141,47 @@ export default function ReadyDispatchPanel() {
       alert("One or more invoices failed — check the Invoices page for what was created.");
     } finally {
       setInvBusy(false);
+    }
+  }
+
+  async function handlePhoto(file: File | undefined) {
+    const order = photoTargetRef.current;
+    if (!file || !order) return;
+    setPhotoBusyId(order.id);
+    try {
+      const reader = new FileReader();
+      const dataUrl = await new Promise<string>((res, rej) => {
+        reader.onload = () => res(reader.result as string);
+        reader.onerror = rej;
+        reader.readAsDataURL(file);
+      });
+      // Downscale the image to keep the record light
+      const img = new Image();
+      await new Promise((res, rej) => { img.onload = res; img.onerror = rej; img.src = dataUrl; });
+      const canvas = document.createElement("canvas");
+      const maxDim = 800;
+      const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+      canvas.width = Math.round(img.width * scale);
+      canvas.height = Math.round(img.height * scale);
+      canvas.getContext("2d")!.drawImage(img, 0, 0, canvas.width, canvas.height);
+      const small = canvas.toDataURL("image/jpeg", 0.75);
+
+      const updated = dataService.order.getById(order.id);
+      if (updated) {
+        await uploadOrderPhoto(order.id, small);
+        await pushOrder({ ...updated, dispatchPhoto: small, updatedAt: new Date().toISOString() });
+        const inv = invoiceFor(order.id);
+        if (inv) {
+          await utils.invoice.update.mutateAsync({ id: inv.id, data: { photoUrl: small, updatedAt: new Date().toISOString() } }).catch(() => {});
+        }
+        try { await utils.order.list.invalidate(); } catch {}
+        try { reloadFromStorage(["sgf_orders"]); } catch {}
+      }
+    } catch (e: any) {
+      console.warn("[Dispatch] photo:", e?.message);
+      alert("Could not save the photo — please try again.");
+    } finally {
+      setPhotoBusyId(null);
+      if (photoFileRef.current) photoFileRef.current.value = "";
     }
   }

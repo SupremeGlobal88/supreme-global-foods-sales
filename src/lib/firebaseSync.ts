@@ -363,7 +363,6 @@ export async function pushOrders(orders: any[]): Promise<{ success: boolean; err
     await set(ref(db, "orders"), orders);
     return { success: true };
   } catch (e: any) {
-
     return { success: false, error: e.message };
   }
 }

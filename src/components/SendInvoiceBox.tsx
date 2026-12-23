@@ -1,6 +1,6 @@
 import { trpc } from "@/providers/trpc";
 import { buildInvoiceMessage } from "@/lib/invoiceShare";
-import { printBrandedInvoiceDoc } from "@/lib/invoiceDocument";
+import { printBrandedInvoiceDoc, downloadSignedInvoicePdf } from "@/lib/invoiceDocument";
 import { MessageCircle, Mail, Printer } from "lucide-react";
 
 /**
@@ -10,6 +10,8 @@ import { MessageCircle, Mail, Printer } from "lucide-react";
  * the print button produces the branded Tax Invoice & Delivery Note —
  * identical to the office InvoicesPage print, INCLUDING the customer's
  * captured signature as proof of receipt.
+ * v2.14.4: Email now also downloads the SIGNED invoice as a PDF first
+ * (browsers cannot attach files to mailto — this is the one-click path).
  */
 export default function SendInvoiceBox({ order, customer }: { order: any; customer?: any }) {
   const { data: invoices = [] } = trpc.invoice.list.useQuery();
@@ -27,6 +29,15 @@ export default function SendInvoiceBox({ order, customer }: { order: any; custom
   const message = buildInvoiceMessage(order, invoice, customer);
   const phone = (customer?.phone || order?.customerPhone || "").replace(/\D/g, "");
   const email = customer?.email || order?.customerEmail || "";
+  const mailto = `mailto:${email}?subject=${encodeURIComponent(`Invoice ${invoice.invoiceNumber} — Supreme Global Foods`)}&body=${encodeURIComponent(message)}`;
+  /** Email flow: browsers can't attach files to mailto, so first download the
+   *  signed branded invoice as a PDF (proper filename pre-filled), then open
+   *  the pre-filled email — attach the downloaded PDF and send. */
+  function emailWithPdf(e: any) {
+    if (e && e.preventDefault) e.preventDefault();
+    try { downloadSignedInvoicePdf(order, invoice, customer); } catch {}
+    setTimeout(() => { window.location.href = mailto; }, 350);
+  }
   const btnStyle: any = {
     display: "inline-flex", alignItems: "center", gap: 6,
     fontSize: 11, padding: "6px 10px", borderRadius: 6, cursor: "pointer",
@@ -52,10 +63,12 @@ export default function SendInvoiceBox({ order, customer }: { order: any; custom
         )}
         {email ? (
           <a
-            href={`mailto:${email}?subject=${encodeURIComponent(`Invoice ${invoice.invoiceNumber} — Supreme Global Foods`)}&body=${encodeURIComponent(message)}`}
+            href={mailto}
+            onClick={emailWithPdf}
             style={{ ...btnStyle, borderColor: "rgba(59,130,246,0.4)", color: "#3B82F6" }}
+            title="Downloads the signed invoice PDF, then opens your mail app — attach the PDF and send"
           >
-            <Mail className="w-3 h-3" /> Email invoice
+            <Mail className="w-3 h-3" /> Email invoice + PDF
           </a>
         ) : (
           <span style={{ ...btnStyle, opacity: 0.45, cursor: "not-allowed" }} title="No email address on file">

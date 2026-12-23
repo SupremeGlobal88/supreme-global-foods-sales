@@ -569,10 +569,10 @@ export default function ReadyDispatchPanel() {
                     disabled={shortBusyId !== null}
                     onClick={() => handleReviewShort(order, r.id)}
                     className="btn-secondary text-xs flex-shrink-0"
-                    style={{ opacity: shortBusyId === order.id ? 0.6 : 1 }}
+                    style={{ opacity: shortBusyId === r.id ? 0.6 : 1 }}
                   >
                     <CheckCircle className="w-3 h-3" />
-                    {shortBusyId === order.id ? "Saving..." : "SOH corrected — mark reviewed"}
+                    {shortBusyId === r.id ? "Saving..." : "SOH corrected — mark reviewed"}
                   </button>
                 </div>
               ))}

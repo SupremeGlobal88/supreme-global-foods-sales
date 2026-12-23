@@ -3,10 +3,11 @@ import { trpc } from "@/providers/trpc";
 import { useAuth } from "@/hooks/useAuth";
 import { reloadFromStorage } from "@/lib/dataService";
 import { pushOrder } from "@/lib/firebaseSync";
-import { Package, CheckCircle, MapPin, Calendar, AlertTriangle, Ban, RotateCcw } from "lucide-react";
+import { Package, CheckCircle, MapPin, Calendar, AlertTriangle, Ban, RotateCcw, Pencil, ChevronDown, ChevronUp } from "lucide-react";
 import {
   needsPickerConfirm, ensureFactoryCancelFlag, confirmFactoryReturn,
 } from "@/lib/factoryCancel";
+import { amendOrderAfterPicking, reportShortStock, buildOrderTrail } from "@/lib/factoryScenarios";
 
 /**
  * PHASE 2 — DIGITAL PICKING VIEW (factory floor)
@@ -91,6 +92,83 @@ export default function PickingView() {
     } else {
       alert("Could not confirm the return — please try again.");
     }
+  }
+
+  // SCENARIO 1 — amend quantities after picking has started. The totals are
+  // recalculated, stock is adjusted by the delta and any existing invoice is
+  // rebalanced; the office then CONFIRMS the amendment (ReadyDispatchPanel).
+  const [amendFor, setAmendFor] = useState<any | null>(null);
+  const [amendQtys, setAmendQtys] = useState<Record<number, string>>({});
+  const [amendReason, setAmendReason] = useState("");
+  const [amendBusy, setAmendBusy] = useState(false);
+
+  // SCENARIO 3 — short stock at picking. Picker reports ordered vs available;
+  // the office corrects SOH manually and reviews the report.
+  const [shortFor, setShortFor] = useState<any | null>(null);
+  const [shortAvail, setShortAvail] = useState<Record<number, string>>({});
+  const [shortBusy, setShortBusy] = useState(false);
+
+  // Q7 — traceability trail toggle
+  const [trailFor, setTrailFor] = useState<any | null>(null);
+
+  function openAmend(order: any) {
+    const q: Record<number, string> = {};
+    (order.items || []).forEach((it: any, i: number) => { q[i] = String(it.quantity ?? ""); });
+    setAmendQtys(q);
+    setAmendReason("");
+    setAmendFor(amendFor === order.id ? null : order.id);
+    setShortFor(null);
+    setTrailFor(null);
+  }
+
+  function openShort(order: any) {
+    const a: Record<number, string> = {};
+    (order.items || []).forEach((it: any, i: number) => { a[i] = ""; });
+    setShortAvail(a);
+    setShortFor(shortFor === order.id ? null : order.id);
+    setAmendFor(null);
+    setTrailFor(null);
+  }
+
+  function toggleTrail(order: any) {
+    setTrailFor(trailFor === order.id ? null : order.id);
+    setAmendFor(null);
+    setShortFor(null);
+  }
+
+  async function handleAmendSave(order: any) {
+    const changes = Object.entries(amendQtys)
+      .map(([i, v]) => ({ itemIndex: Number(i), newQty: Number(v) }))
+      .filter((c) => Number.isFinite(c.newQty));
+    if (changes.length === 0) { alert("Enter the new quantities first."); return; }
+    if (!confirm(`Amend ${order.orderNumber}? Totals will be recalculated, stock adjusted, and the office must confirm the amendment.`)) return;
+    setAmendBusy(true);
+    const res = await amendOrderAfterPicking(order.id, changes, amendReason.trim(), user?.name || "factory");
+    setAmendBusy(false);
+    if (res.ok) {
+      setAmendFor(null);
+      try { await utils.order.list.invalidate(); } catch {}
+      try { await utils.order.getStats.invalidate(); } catch {}
+      try { await utils.stock.list.invalidate(); } catch {}
+      try { await utils.invoice.list.invalidate(); } catch {}
+    }
+    alert(res.message);
+  }
+
+  async function handleShortSave(order: any) {
+    const items = Object.entries(shortAvail)
+      .filter(([, v]) => v !== "" && v !== null && v !== undefined)
+      .map(([i, v]) => ({ itemIndex: Number(i), availableQty: Number(v) }));
+    if (items.length === 0) { alert("Enter the available quantity for at least one item that is short."); return; }
+    if (!confirm(`Report short stock on ${order.orderNumber}? The office will correct the stock manually and decide the shortfall.`)) return;
+    setShortBusy(true);
+    const res = await reportShortStock(order.id, items, user?.name || "factory");
+    setShortBusy(false);
+    if (res.ok) {
+      setShortFor(null);
+      try { await utils.order.list.invalidate(); } catch {}
+    }
+    alert(res.message);
   }
 
   /** Toggle one item's picked flag. Writes to the orders store and pushes the
@@ -258,6 +336,28 @@ export default function PickingView() {
                   style={{ width: `${items.length ? (pickedCount / items.length) * 100 : 0}%`, backgroundColor: allPicked ? "#4ADE80" : "#D4A843" }}
                 />
               </div>
+              {/* v2.13.0 — factory scenario actions */}
+              <div className="flex items-center gap-2 mt-3 flex-wrap">
+                <button type="button" onClick={() => openAmend(order)} className="text-[11px] font-body px-2.5 py-1.5 rounded-md" style={{ border: "1px solid #2A2B2C", color: "#D4A843" }}>
+                  <Pencil className="w-3 h-3 inline mr-1" />{amendFor === order.id ? "Close amend" : "Amend quantities"}
+                </button>
+                <button type="button" onClick={() => openShort(order)} className="text-[11px] font-body px-2.5 py-1.5 rounded-md" style={{ border: "1px solid #2A2B2C", color: "#F59E0B" }}>
+                  <AlertTriangle className="w-3 h-3 inline mr-1" />{shortFor === order.id ? "Close short stock" : "Short stock"}
+                </button>
+                <button type="button" onClick={() => toggleTrail(order)} className="text-[11px] font-body px-2.5 py-1.5 rounded-md" style={{ border: "1px solid #2A2B2C", color: "#8A8B8C" }}>
+                  {trailFor === order.id ? <ChevronUp className="w-3 h-3 inline mr-1" /> : <ChevronDown className="w-3 h-3 inline mr-1" />}Trail
+                </button>
+                {order.amendment && order.amendment.status === "pending" && (
+                  <span className="text-[11px] font-body px-2 py-1 rounded-md" style={{ backgroundColor: "rgba(212,168,67,0.12)", color: "#D4A843", border: "1px solid rgba(212,168,67,0.4)" }}>
+                    Amended {order.amendment.at ? new Date(order.amendment.at).toLocaleString("en-ZA", { dateStyle: "short", timeStyle: "short" }) : ""} — awaiting office confirmation
+                  </span>
+                )}
+                {(order.shortStockReports || []).some((r: any) => r.status === "open") && (
+                  <span className="text-[11px] font-body px-2 py-1 rounded-md" style={{ backgroundColor: "rgba(245,158,11,0.12)", color: "#F59E0B", border: "1px solid rgba(245,158,11,0.4)" }}>
+                    Short stock reported — office notified
+                  </span>
+                )}
+              </div>
             </div>
 
             {/* Items — big touch targets for gloved hands */}
@@ -308,6 +408,103 @@ export default function PickingView() {
                 );
               })}
             </div>
+
+            {/* SCENARIO 1 — amendment panel */}
+            {amendFor === order.id && (
+              <div className="p-4" style={{ borderBottom: "1px solid #18191A", backgroundColor: "rgba(212,168,67,0.04)" }}>
+                <div className="text-xs font-body font-semibold mb-2" style={{ color: "#D4A843" }}>AMEND QUANTITIES</div>
+                <div className="text-[10px] font-body mb-3" style={{ color: "#8A8B8C" }}>
+                  Change any quantity below. Stock is adjusted, totals are recalculated and any invoice is rebalanced — the office must confirm the amendment.
+                </div>
+                <div className="space-y-2">
+                  {items.map((it: any, i: number) => (
+                    <div key={i} className="flex items-center gap-3">
+                      <span className="flex-1 min-w-0 text-sm font-body truncate" style={{ color: "#E8E8E9" }}>{it.productName || "Unknown"}</span>
+                      <span className="text-[11px] font-mono-data text-[#8A8B8C] flex-shrink-0">ordered {it.quantity}{it.unitLabel ? ` ${it.unitLabel}` : ""}</span>
+                      <input
+                        type="number"
+                        min={0}
+                        value={amendQtys[i] ?? String(it.quantity ?? "")}
+                        onChange={(e) => setAmendQtys((p) => ({ ...p, [i]: e.target.value }))}
+                        className="input-field w-20 flex-shrink-0 text-right"
+                        style={{ fontSize: "0.85rem", padding: "6px 8px" }}
+                      />
+                    </div>
+                  ))}
+                </div>
+                <input
+                  type="text"
+                  value={amendReason}
+                  onChange={(e) => setAmendReason(e.target.value)}
+                  placeholder="Reason (e.g. customer phoned to change the order)"
+                  className="input-field w-full mt-3"
+                  style={{ fontSize: "0.8rem" }}
+                />
+                <div className="flex gap-2 mt-3">
+                  <button type="button" disabled={amendBusy} onClick={() => handleAmendSave(order)} className="btn-primary text-xs" style={{ opacity: amendBusy ? 0.6 : 1 }}>
+                    {amendBusy ? "Saving..." : "Save Amendment"}
+                  </button>
+                  <button type="button" onClick={() => setAmendFor(null)} className="text-xs font-body px-3 py-2 rounded-md" style={{ border: "1px solid #2A2B2C", color: "#8A8B8C" }}>
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* SCENARIO 3 — short stock panel */}
+            {shortFor === order.id && (
+              <div className="p-4" style={{ borderBottom: "1px solid #18191A", backgroundColor: "rgba(245,158,11,0.04)" }}>
+                <div className="text-xs font-body font-semibold mb-1" style={{ color: "#F59E0B" }}>SHORT STOCK — how much do you actually have?</div>
+                <div className="text-[10px] font-body mb-3" style={{ color: "#8A8B8C" }}>
+                  Leave blank for items you can fill completely. The office is notified and will correct the stock manually.
+                </div>
+                <div className="space-y-2">
+                  {items.map((it: any, i: number) => (
+                    <div key={i} className="flex items-center gap-3">
+                      <span className="flex-1 min-w-0 text-sm font-body truncate" style={{ color: "#E8E8E9" }}>{it.productName || "Unknown"}</span>
+                      <span className="text-[11px] font-mono-data text-[#8A8B8C] flex-shrink-0">ordered {it.quantity}{it.unitLabel ? ` ${it.unitLabel}` : ""}</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={it.quantity}
+                        value={shortAvail[i] ?? ""}
+                        onChange={(e) => setShortAvail((p) => ({ ...p, [i]: e.target.value }))}
+                        placeholder="have"
+                        className="input-field w-20 flex-shrink-0 text-right"
+                        style={{ fontSize: "0.85rem", padding: "6px 8px" }}
+                      />
+                    </div>
+                  ))}
+                </div>
+                <div className="flex gap-2 mt-3">
+                  <button type="button" disabled={shortBusy} onClick={() => handleShortSave(order)} className="btn-primary text-xs" style={{ opacity: shortBusy ? 0.6 : 1 }}>
+                    {shortBusy ? "Saving..." : "Report Short Stock"}
+                  </button>
+                  <button type="button" onClick={() => setShortFor(null)} className="text-xs font-body px-3 py-2 rounded-md" style={{ border: "1px solid #2A2B2C", color: "#8A8B8C" }}>
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Q7 — traceability trail */}
+            {trailFor === order.id && (
+              <div className="p-4" style={{ borderBottom: "1px solid #18191A" }}>
+                <div className="text-xs font-body font-semibold mb-3" style={{ color: "#8A8B8C" }}>ORDER TRAIL</div>
+                <div className="space-y-0">
+                  {buildOrderTrail(order).map((t, ti) => (
+                    <div key={ti} className="pb-3" style={{ borderLeft: "2px solid #2A2B2C", paddingLeft: 12 }}>
+                      <div className="text-xs font-body font-semibold" style={{ color: "#E8E8E9" }}>{t.label}</div>
+                      {t.detail && <div className="text-[11px] font-body mt-0.5" style={{ color: "#8A8B8C" }}>{t.detail}</div>}
+                      <div className="text-[10px] font-mono-data mt-0.5" style={{ color: "#5A5B5C" }}>{new Date(t.at).toLocaleString("en-ZA", { dateStyle: "medium", timeStyle: "short" })}</div>
+                    </div>
+                  ))}
+                  {buildOrderTrail(order).length === 0 && (
+                    <div className="text-xs font-body" style={{ color: "#8A8B8C" }}>No events recorded yet.</div>
+                  )}
+                </div>
+              </div>
+            )}
 
             {/* Mark Ready — only when fully picked */}
             <div className="p-4">

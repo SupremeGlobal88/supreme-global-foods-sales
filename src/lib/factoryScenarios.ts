@@ -25,12 +25,6 @@ import { pushOrder, pushProducts, pushInvoice, pushAudit } from "./firebaseSync"
  *   goods to sellable or discards them. A credit note (RC invoice, balanceDue
  *   0) is issued automatically and linked to the order.
  *
- * ITEM 7 — AT-THE-DOOR DELIVERY EXCEPTIONS
- *   Driver/rep raises an exception (refused / damaged / short / partial) with
- *   photos + reason; the order moves to status "delivery_exception" so the
- *   office can see it. The office resolves: re-deliver, mark delivered, or
- *   cancel (write-off). Exceptions NEVER auto-create returns.
- *
  * Q7 — buildOrderTrail() renders the full lifecycle (captured → picking →
  *   ready → delivered/collected → invoiced → paid) for the traceability view.
  *
@@ -551,6 +545,7 @@ export async function resolveDeliveryException(
     reloadFromStorage(["sgf_orders"]);
     try { await pushOrder(all[idx]); } catch (e: any) { console.warn("[factoryScenarios] push:", e?.message); }
     notifyOrdersChanged();
+    try { await utilsLikeInvalidate(); } catch {}
     await audit("DELIVERY_EXCEPTION_RESOLVED", "order", orderId,
       `Delivery exception on ${order.orderNumber || orderId} resolved by ${byUser}: ${label}.`,
       byUser);
@@ -559,6 +554,11 @@ export async function resolveDeliveryException(
     console.warn("[factoryScenarios] resolve exception:", e?.message);
     return { ok: false, message: "Could not resolve the exception — please try again." };
   }
+}
+
+async function utilsLikeInvalidate() {
+  // No direct tRPC access from the lib layer; the views invalidate themselves.
+  return;
 }
 
 // ---------- Q7 — traceability lifecycle ----------
@@ -583,6 +583,7 @@ export function buildOrderTrail(order: any, invoice?: any): TrailEntry[] {
   for (const r of order.shortStockReports || []) push(r.at, "Short stock reported", `${r.by || ""}: ${(r.items || []).map((i: any) => `${i.productName} short ${i.shortQty}`).join("; ")}${r.status === "open" ? " — open" : " — reviewed"}`);
   if (order.pickingCompletedAt) push(order.pickingCompletedAt, "Picking completed", "");
   if (order.status === "ready" && order.readyAt) push(order.readyAt, "Ready for delivery", "");
+  if (order.factoryCancel) push(order.factoryCancel.at, "Cancelled — return to barrels", `${(order.factoryCancel.items || []).length} item(s) — ${order.factoryCancel.pickerConfirmedAt ? "picker confirmed return" : "awaiting picker confirmation"}`);
   if (order.deliveryException) {
     push(order.deliveryException.at, "Delivery exception raised", `${order.deliveryException.type || "issue"} — ${order.deliveryException.by || ""}${order.deliveryException.checkIn?.lat ? ` · GPS ${Number(order.deliveryException.checkIn.lat).toFixed(4)}, ${Number(order.deliveryException.checkIn.lng).toFixed(4)}` : ""}${order.deliveryException.resolution ? "" : " — AWAITING OFFICE RESOLUTION"}`);
     if (order.deliveryException.resolution) {

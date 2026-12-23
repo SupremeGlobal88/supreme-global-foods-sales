@@ -493,7 +493,7 @@ export default function ReadyDispatchPanel() {
           </div>
           <div className="flex gap-2 flex-wrap">
             <button type="button" onClick={() => notifyWhatsApp(currentStop)} className="btn-secondary text-xs" style={{ borderColor: "rgba(37,211,102,0.3)", color: "#25D366" }}><MessageCircle className="w-3 h-3" /> Send WhatsApp</button>
-            <button type="button" onClick={() =>notifyEmail(currentStop)} className="btn-secondary text-xs" style={{ borderColor: "rgba(59,130,246,0.3)", color: "#3B82F6" }}><Mail className="w-3 h-3" /> Send Email</button>
+            <button type="button" onClick={() => notifyEmail(currentStop)} className="btn-secondary text-xs" style={{ borderColor: "rgba(59,130,246,0.3)", color: "#3B82F6" }}><Mail className="w-3 h-3" /> Send Email</button>
             {(notifyIdx || 0) < notifyList.length - 1 ? (
               <button type="button" onClick={() => setNotifyIdx((notifyIdx || 0) + 1)} className="btn-primary text-xs">Next Stop &rarr;</button>
             ) : (

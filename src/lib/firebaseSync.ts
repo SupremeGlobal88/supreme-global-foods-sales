@@ -27,6 +27,7 @@ import {
   remove,
 } from "firebase/database";
 import { getStorage, ref as storageRef, uploadString, getDownloadURL } from "firebase/storage";
+import { getAuth, signInAnonymously } from "firebase/auth";
 
 const CONFIG_KEY = "sgf_firebase_config";
 
@@ -94,6 +95,33 @@ function setConnectionState(connected: boolean) {
   connectionCallbacks.forEach((cb) => cb(connected));
 }
 
+/** v2.13.4 — Anonymous Auth hardening.
+ *  The app silently signs each device in with Firebase Anonymous Auth so the
+ *  Realtime Database and Storage rules can later require an authenticated
+ *  request (closing the "anyone with the URL" hole). Fire-and-forget: sync
+ *  keeps working either way; the SDK attaches the token to every call
+ *  automatically once signed in. Rules stay open until the console rules are
+ *  tightened, so nothing breaks in the meantime. */
+let anonAuthPromise: Promise<any> | null = null;
+function ensureAnonymousAuth(app: any): Promise<any> {
+  if (!anonAuthPromise) {
+    anonAuthPromise = (async () => {
+      try {
+        const auth = getAuth(app);
+        if (auth.currentUser) return auth.currentUser;
+        const cred = await signInAnonymously(auth);
+        return cred.user;
+      } catch (e: any) {
+        // Anonymous provider not enabled yet, or transient failure — retry next init.
+        anonAuthPromise = null;
+        console.warn("[firebaseSync] anonymous auth deferred:", e?.code || "unknown");
+        return null;
+      }
+    })();
+  }
+  return anonAuthPromise;
+}
+
 /** Set up Firebase connection state monitoring */
 function monitorConnection() {
   if (!db) return;
@@ -124,6 +152,7 @@ export function initFirebase(userConfig?: any): boolean {
   const existingApps = getApps();
   if (existingApps.length > 0) {
     db = getDatabase(existingApps[0]);
+    ensureAnonymousAuth(existingApps[0]).catch(() => {});
     monitorConnection();
     return true;
   }
@@ -131,6 +160,7 @@ export function initFirebase(userConfig?: any): boolean {
   try {
     const app = initializeApp(config);
     db = getDatabase(app);
+    ensureAnonymousAuth(app).catch(() => {});
     monitorConnection();
 
     return true;

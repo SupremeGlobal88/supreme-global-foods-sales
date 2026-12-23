@@ -1,634 +1,1117 @@
-import { useState, useMemo, useRef } from "react";
+import { useState, useMemo, useRef, useEffect } from "react";
+import { trpc } from "@/providers/trpc";
 import { useAuth } from "@/hooks/useAuth";
 import { useRole } from "@/hooks/useRole";
-import { trpc } from "@/providers/trpc";
-import { formatR, safeNum } from "@/lib/format";
+import { reloadFromStorage, generateInvoiceForOrder, dataService, getBankingDetails, diagnoseMissingOrders } from "@/lib/dataService";
+import { getCompanyConfig } from "@/lib/companyConfig";
+import * as staticData from "@/data/staticData";
 import {
-  Plus, Search, Eye, Printer, X, Edit, Copy, Trash2,
-  AlertTriangle, CheckCircle, Clock, FileText, FlaskConical,
+  Plus, X, Printer, ChevronDown, ChevronUp, Package, CheckCircle,
+  Truck, Ban, Tag, DollarSign, AlertTriangle, FlaskConical,
+  ShoppingBag, Pencil, RotateCcw, Info, Search, FileText, Mail,
+  Shield,
 } from "lucide-react";
 import PickingView from "./PickingView";
 import DeliveryView from "./DeliveryView";
-import { ROLE_LABELS } from "@/components/RoleGuard";
-import { printDocument, formatDate, formatDateTime } from "@/lib/print";
-import { getCompanyConfig, COMPANY_KEYS } from "@/lib/companyConfig";
 
-// NOTE: InvoicesPage.tsx is intentionally NOT imported here — it must never
-// receive changes (user mandate). Do not add imports from InvoicesPage.
+// Ref for sample quantity override — updated synchronously in startEditOrder
+const sampleOverrideRef = { current: false };
+
+const PRICE_TIERS = [
+  { key: "corporate", label: "Corporate", color: "#D4A843" },
+  { key: "bulk", label: "Bulk", color: "#6366F1" },
+  { key: "wholesale", label: "Wholesale", color: "#4ADE80" },
+  { key: "retail", label: "Retail", color: "#F59E0B" },
+];
 
 const STATUS_LABELS: Record<string, { label: string; color: string }> = {
   pending: { label: "Pending", color: "#F59E0B" },
   picking: { label: "Picking", color: "#6366F1" },
-  ready: { label: "Ready for Delivery", color: "#3B82F6" },
+  ready: { label: "Ready", color: "#4ADE80" },
   delivered: { label: "Delivered", color: "#4ADE80" },
   cancelled: { label: "Cancelled", color: "#EF4444" },
-  converted: { label: "Converted to Order", color: "#4ADE80" },
+  sample_delivered: { label: "Sample", color: "#D4A843" },
+  // Quote statuses
+  draft: { label: "Draft", color: "#8A8B8C" },
+  sent: { label: "Sent", color: "#6366F1" },
+  accepted: { label: "Accepted", color: "#4ADE80" },
+  rejected: { label: "Rejected", color: "#EF4444" },
+  converted: { label: "Converted", color: "#D4A843" },
 };
 
-const PRICE_TIERS = [
-  { key: "wholesale", label: "Wholesale", color: "#4ADE80" },
-  { key: "semi_wholesale", label: "Semi-Wholesale", color: "#F59E0B" },
-  { key: "retail", label: "Retail", color: "#EF4444" },
-  { key: "corporate", label: "Corporate", color: "#6366F1" },
+/** GRACE PERIOD for the customer-completeness check: before this date the check
+ *  WARNS but does not block; on/after this date it becomes a hard block. */
+const COMPLETENESS_HARDEN_DATE = "2027-01-06";
+
+/** Dedicated component for Generate Invoice button.
+ *  Uses tRPC useQuery with 5s polling so React auto-renders
+ *  when invoices change from other devices. This guarantees the
+ *  button always shows correct state after any admin generates. */
+function safeNum(n: any, fallback = 0): number {
+  const val = Number(n);
+  return Number.isFinite(val) ? val : fallback;
+}
+function GenerateInvoiceButton({
+  orderId,
+}: {
+  orderId: number;
+}) {
+  const [busy, setBusy] = useState(false);
+  const utils = trpc.useUtils();
+
+  // Use tRPC useQuery — ALWAYS fetch fresh on mount + poll every 5s
+  // The button only mounts when an order is EXPANDED, so refetchOnMount
+  // guarantees we see the latest invoices from other admins
+  const { data: liveInvoices } = trpc.invoice.list.useQuery(undefined, {
+    refetchInterval: 5000,
+    refetchOnMount: "always",
+    staleTime: 0,
+  });
+
+  const hasInvoice = (liveInvoices || []).some(
+    (i: any) => i.orderId == orderId && (i.invoiceNumber?.startsWith("SGF") || i.invoiceNumber?.startsWith("RC"))
+  );
+
+  return (
+    <button
+      onClick={async () => {
+        if (busy) return;
+        setBusy(true);
+        reloadFromStorage();
+        const invNum = generateInvoiceForOrder(orderId);
+        if (invNum) {
+          // Push to Firebase — CRITICAL: push BOTH invoice AND order
+          // so all devices see the invoiceNumber link on the order
+          try {
+            const allInv = dataService.invoice.list();
+            const newInv = allInv.find((i: any) => i.orderId == orderId && i.invoiceNumber === invNum);
+            const allOrd = dataService.order.list();
+            const updatedOrd = allOrd.find((o: any) => o.id == orderId);
+            const { pushInvoice, pushOrder } = await import("@/lib/firebaseSync");
+            if (newInv) await pushInvoice(newInv);
+            if (updatedOrd) await pushOrder(updatedOrd);
+          } catch (e: any) {
+            console.warn("[Invoice] Firebase push:", e?.message);
+          }
+          // Force UI refresh — tRPC will auto-re-render with fresh data
+          await utils.invoice.list.refetch();
+          reloadFromStorage();
+          alert("Invoice " + invNum + " created and synced!");
+        } else {
+          alert("Invoice generation is busy. Please wait and try again.");
+          setBusy(false);
+        }
+      }}
+      disabled={busy}
+      className="btn-secondary text-xs flex items-center gap-1.5"
+      style={{
+        borderColor: hasInvoice ? "rgba(74,222,128,0.3)" : "rgba(239,68,68,0.5)",
+        color: hasInvoice ? "#4ADE80" : busy ? "#8A8B8C" : "#EF4444",
+        backgroundColor: hasInvoice ? "rgba(74,222,128,0.08)" : busy ? "rgba(138,139,140,0.08)" : "rgba(239,68,68,0.08)",
+        opacity: busy ? 0.6 : 1,
+        cursor: busy ? "not-allowed" : "pointer",
+      }}
+    >
+      <FileText className="w-3 h-3" />
+      {busy ? "Generating..." : hasInvoice ? "Regenerate Invoice" : "Generate Invoice"}
+      {!hasInvoice && !busy && <span className="w-1.5 h-1.5 rounded-full bg-[#EF4444] animate-pulse" />}
+    </button>
+  );
+}
+
+// Mobile-friendly product picker modal
+function ProductPickerModal({
+  isOpen,
+  onClose,
+  onSelect,
+  stockItems,
+  availableStock,
+  selectedId,
+}: {
+  isOpen: boolean;
+  onClose: () => void;
+  onSelect: (id: number) => void;
+  stockItems: any[];
+  availableStock: Record<number, number>;
+  selectedId: number;
+}) {
+  const [search, setSearch] = useState("");
+  const searchRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (isOpen) {
+      setSearch("");
+      // Only auto-focus on desktop — mobile keyboard pushes modal up
+      const isMobile = window.innerWidth < 768 || "ontouchstart" in window;
+      if (!isMobile) {
+        setTimeout(() => searchRef.current?.focus(), 100);
+      }
+    }
+  }, [isOpen]);
+
+  if (!isOpen) return null;
+
+  const filtered = (stockItems || [])
+    .filter((s) => {
+      if (!search.trim()) return true;
+      const q = search.toLowerCase();
+      return (
+        s.productName?.toLowerCase().includes(q) ||
+        s.productCode?.toLowerCase().includes(q) ||
+        s.category?.toLowerCase().includes(q)
+      );
+    })
+    .sort((a, b) => {
+      // Sort by availability first (in-stock first), then alphabetically
+      const availA = availableStock[a.id] || 0;
+      const availB = availableStock[b.id] || 0;
+      if (availA > 0 && availB <= 0) return -1;
+      if (availA <= 0 && availB > 0) return 1;
+      return (a.productName || "").localeCompare(b.productName || "");
+    });
+
+  return (
+    <div className="fixed inset-0 z-[60] flex items-end sm:items-center justify-center" style={{ backgroundColor: "rgba(0,0,0,0.8)" }} onClick={onClose}>
+      <div
+        className="card-surface w-full sm:max-w-lg sm:mx-4 max-h-[85vh] flex flex-col"
+        style={{ borderRadius: "16px 16px 0 0", maxHeight: "85vh" }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Header */}
+        <div className="flex items-center justify-between p-4 border-b" style={{ borderColor: "#222324" }}>
+          <h3 className="font-display font-semibold text-white text-lg">Select Product</h3>
+          <button onClick={onClose} className="p-2 rounded-full hover:bg-[#222324] cursor-pointer">
+            <X className="w-5 h-5 text-[#8A8B8C]" />
+          </button>
+        </div>
+
+        {/* Search */}
+        <div className="p-4 border-b" style={{ borderColor: "#222324" }}>
+          <div className="relative">
+            <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-[#8A8B8C]" />
+            <input
+              ref={searchRef}
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search by name, code or category..."
+              className="input-field w-full pl-10"
+              autoComplete="off"
+            />
+          </div>
+          <div className="flex items-center gap-4 mt-2 text-xs">
+            <span className="text-[#4ADE80]">● In Stock</span>
+            <span className="text-[#EF4444]">● Out of Stock</span>
+            <span className="text-[#8A8B8C]">{filtered.length} products</span>
+          </div>
+        </div>
+
+        {/* Product List */}
+        <div className="flex-1 overflow-y-auto" style={{ maxHeight: "calc(85vh - 160px)" }}>
+          {filtered.length === 0 && (
+            <div className="p-8 text-center text-[#8A8B8C] text-sm">No products found</div>
+          )}
+          {filtered.map((s) => {
+            const avail = availableStock[s.id] || 0;
+            const isOutOfStock = avail <= 0;
+            const isSelected = selectedId === s.id;
+            const canSelect = !isOutOfStock || isSelected;
+            return (
+              <div
+                key={s.id}
+                onPointerUp={(e) => {
+                  // Only select if user actually tapped (minimal movement)
+                  if (canSelect) {
+                    onSelect(s.id);
+                    onClose();
+                  }
+                }}
+                className="w-full text-left border-b select-none"
+                style={{
+                  borderColor: "#18191A",
+                  backgroundColor: isSelected ? "rgba(212, 168, 67, 0.12)" : "transparent",
+                  opacity: isOutOfStock && !isSelected ? 0.5 : 1,
+                  minHeight: 56,
+                  padding: "12px 16px",
+                  cursor: canSelect ? "pointer" : "not-allowed",
+                  touchAction: "manipulation",
+                  WebkitTapHighlightColor: "rgba(212,168,67,0.2)",
+                }}
+                role="button"
+                aria-label={`${s.productName}, ${avail} available`}
+              >
+                <div className="flex items-center justify-between pointer-events-none">
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span
+                        className="w-2.5 h-2.5 rounded-full flex-shrink-0"
+                        style={{ backgroundColor: isOutOfStock ? "#EF4444" : "#4ADE80" }}
+                      />
+                      <span className="text-sm font-body font-medium text-[#E8E8E9] truncate">
+                        {s.productName}
+                      </span>
+                      {isSelected && (
+                        <span className="text-xs flex-shrink-0 px-2 py-0.5 rounded-full" style={{ backgroundColor: "rgba(212, 168, 67, 0.2)", color: "#D4A843" }}>
+                          Selected
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-3 mt-1 ml-[18px]">
+                      <span className="text-xs text-[#8A8B8C] font-mono-data">{s.productCode}</span>
+                      <span className="text-xs text-[#8A8B8C]">{s.category}</span>
+                      {s.color && <span className="text-xs" style={{ color: "#D4A843" }}>{s.color}</span>}
+                      {s.description && <span className="text-xs text-[#8A8B8C] truncate max-w-[200px]">{s.description}</span>}
+                    </div>
+                  </div>
+                  <div className="text-right flex-shrink-0 ml-3">
+                    <div className={`text-sm font-display font-semibold ${isOutOfStock ? "text-[#EF4444]" : "text-[#4ADE80]"}`}>
+                      {avail} avail
+                    </div>
+                    <div className="text-xs text-[#8A8B8C]">SOH: {s.quantity || 0}</div>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// Order queue (row 1) — the operational pipeline per the enhancements script:
+// TAB1 For Approval, TAB2 Pending, TAB3 Picking/Picklist, TAB4 Ready for Delivery
+const queueTabs = [
+  { key: "approval", label: "For Approval" },
+  { key: "pending", label: "Pending" },
+  { key: "picking", label: "Picking / Picklist" },
+  { key: "ready", label: "Ready for Delivery" },
+  { key: "all", label: "All Orders" },
+];
+// View filters (row 2) — narrower slices of any queue (replaces the old status tabs)
+const viewFilters = [
+  { key: "all", label: "All" },
+  { key: "delivered", label: "Delivered" },
+  { key: "cancelled", label: "Cancelled" },
+  { key: "sample", label: "Samples" },
+  { key: "quotes", label: "Quotes" },
 ];
 
 export default function OrdersPage() {
   const { user } = useAuth();
-  const { isAdmin } = useRole();
+  const { isAdmin, isSalesRep, isSuperAdmin, role } = useRole();
+  const myRepName = user?.name || "";
+  // BELOW-CORPORATE APPROVAL is restricted to David (Super Admin) only — per Collin, 22 Dec 2026.
+  // Other super admins keep the customer-blocking overrides (inactive / credit / COD)
+  // but can never approve a price below the corporate floor.
+  const isDavid = (user?.name || "").trim().toLowerCase() === "david";
+  const canApproveBelowCorporate = isSuperAdmin && isDavid;
+  const banking = getBankingDetails();
   const utils = trpc.useUtils();
-  const [showForm, setShowForm] = useState(false);
-  const [editingOrder, setEditingOrder] = useState<any | null>(null);
-  const [expandedOrder, setExpandedOrder] = useState<any | null>(null);
-  const [orderSearch, setOrderSearch] = useState("");
-  const [viewFilter, setViewFilter] = useState("all");
-  const [queueTab, setQueueTab] = useState("all");
-  const formRef = useRef<HTMLDivElement>(null);
 
-  const { data: orders, isLoading } = trpc.order.list.useQuery(undefined, {
-    refetchInterval: 8000,
+  const [queueTab, setQueueTab] = useState("all");
+  const [viewFilter, setViewFilter] = useState("all");
+  const [orderSearch, setOrderSearch] = useState("");
+  const [expandedOrder, setExpandedOrder] = useState<number | null>(null);
+  const [showForm, setShowForm] = useState(false);
+  const [editingOrder, setEditingOrder] = useState<any>(null);
+
+  const [formData, setFormData] = useState({
+    customerId: 0, orderType: "regular" as "regular" | "sample" | "quote",
+    paymentTerms: "cod" as "cod" | "7_days" | "14_days" | "30_days",
+    priceTier: "wholesale" as "corporate" | "bulk" | "wholesale" | "retail",
+    deliveryAddress: "", deliveryDate: "", notes: "",
+    items: [] as { stockItemId: number; quantity: number; unitPrice?: number }[],
+  });
+  const [customerSearch, setCustomerSearch] = useState("");
+  const [showCustomerDropdown, setShowCustomerDropdown] = useState(false);
+  const customerInputRef = useRef<HTMLInputElement>(null);
+
+  // Admin override for below-corporate pricing
+  const [adminOverride, setAdminOverride] = useState(false);
+  const [adminPin, setAdminPin] = useState("");
+
+  // Product picker modal state
+  const [productPickerOpen, setProductPickerOpen] = useState(false);
+  const [productPickerIndex, setProductPickerIndex] = useState<number>(0);
+
+  const { data: orders } = trpc.order.list.useQuery(undefined, {
+    refetchInterval: 5000,
+    refetchOnMount: "always",
+  });
+  const { data: invoices } = trpc.invoice.list.useQuery(undefined, {
+    refetchInterval: 5000,
     refetchOnMount: "always",
   });
   const { data: customers } = trpc.customer.search.useQuery({ query: " " });
-  const { data: stockItems } = trpc.stock.list.useQuery();
-  const { data: invoices } = trpc.invoice.list.useQuery(undefined, {
-    refetchInterval: 8000,
-    refetchOnMount: "always",
-  });
-  const { data: stats } = trpc.order.getStats.useQuery(undefined, {
-    refetchInterval: 8000,
-  });
+  const { data: stockItems } = trpc.stock.search.useQuery({ query: " " });
+  const { data: stats } = trpc.order.getStats.useQuery();
 
+  // Direct dataService check — bypasses tRPC cache for "NO INVOICE" detection
+  const [liveInvoiceOrderIds, setLiveInvoiceOrderIds] = useState<Set<number>>(new Set());
+  useEffect(() => {
+    function refresh() {
+      const allInv = dataService.invoice.list();
+      const ids = new Set(allInv.filter((i: any) => i.invoiceNumber?.startsWith("SGF") || i.invoiceNumber?.startsWith("RC")).map((i: any) => Number(i.orderId)));
+      setLiveInvoiceOrderIds(ids);
+    }
+    refresh();
+    const interval = setInterval(refresh, 3000);
+    window.addEventListener("firebaseDataReceived", refresh);
+    return () => { clearInterval(interval); window.removeEventListener("firebaseDataReceived", refresh); };
+  }, []);
+
+  // DEEP DIAGNOSTIC: Search for missing orders across all data sources
+  useEffect(() => {
+    try {
+      const missingNumbers = ["SMP-20261028-09379008", "ORD-20261028-08534720"];
+      const diag = diagnoseMissingOrders(missingNumbers);
+      console.log("[ORDER DEEP DIAGNOSTIC] Results:", diag);
+      for (const f of diag.findings) {
+        console.group(`Order: ${f.orderNumber}`);
+        console.log("In orders:", f.inOrders);
+        console.log("In invoices:", f.inInvoices);
+        console.log("In audit log:", f.inAuditLog);
+        console.log("In follow-ups:", f.inFollowUps);
+        console.log("Similar orders:", f.similarOrders);
+        console.log("Similar invoices:", f.similarInvoices);
+        console.log("Audit entries:", f.auditEntries);
+        console.groupEnd();
+      }
+    } catch (e) {
+      console.error("[ORDER DIAGNOSTIC] Error:", e);
+    }
+  }, []);
+
+  const { data: customerSpecialPrices } = trpc.specialPrice.listByCustomer.useQuery(
+    { customerId: formData.customerId }, { enabled: formData.customerId > 0 }
+  );
+
+  const updateStatus = trpc.order.updateStatus.useMutation({
+    onSuccess: async () => {
+      reloadFromStorage(); // Force re-read from localStorage into memory
+      await utils.order.list.invalidate();
+      await utils.order.getStats.invalidate();
+      await utils.invoice.list.invalidate();
+      await utils.invoice.getStats.invalidate();
+      await utils.salesRep.getStats.invalidate();
+      await utils.salesRep.getSalesBreakdown.invalidate();
+      await utils.stock.search.invalidate();
+      await utils.stock.list.invalidate();
+      await utils.stock.getStats.invalidate();
+      await utils.sampleReport.getAll.invalidate();
+    },
+  });
   const createOrder = trpc.order.create.useMutation({
-    onSuccess: () => {
+    onSuccess: async () => {
+      // CRITICAL FIX: Close popup IMMEDIATELY before any async work.
+      // Previously setShowForm(false) was AFTER await invalidate() calls.
+      // If refetching 5000+ items hangs, the popup stays open forever.
+      setShowForm(false); setEditingOrder(null); sampleOverrideRef.current = false; resetForm();
+      // Background sync — don't block the UI
+      reloadFromStorage();
       utils.order.list.invalidate();
       utils.order.getStats.invalidate();
-      setShowForm(false);
-      resetForm();
+      utils.salesRep.getStats.invalidate();
+      utils.salesRep.getSalesBreakdown.invalidate();
+      utils.stock.search.invalidate();
+      utils.stock.list.invalidate();
+      utils.stock.getStats.invalidate();
+      utils.sampleReport.getAll.invalidate();
+    },
+    onError: (err: any) => {
+      alert("Failed to place order: " + (err.message || "Unknown error. Please check console for details."));
+      console.error("[createOrder] error:", err);
+    },
+    onSettled: () => {
+      // Safety net: always re-enable the form regardless of success/failure
+      setShowForm(false); setEditingOrder(null); sampleOverrideRef.current = false;
     },
   });
   const updateOrder = trpc.order.update.useMutation({
-    onSuccess: () => {
+    onSuccess: async () => {
+      setShowForm(false); setEditingOrder(null); sampleOverrideRef.current = false; resetForm();
+      reloadFromStorage();
       utils.order.list.invalidate();
       utils.order.getStats.invalidate();
-      setShowForm(false);
-      setEditingOrder(null);
-      resetForm();
+      utils.salesRep.getStats.invalidate();
+      utils.salesRep.getSalesBreakdown.invalidate();
+      utils.stock.search.invalidate();
+      utils.stock.list.invalidate();
+      utils.stock.getStats.invalidate();
+      utils.sampleReport.getAll.invalidate();
+    },
+    onError: (err: any) => {
+      alert("Update failed: " + (err.message || "Unknown error"));
+    },
+    onSettled: () => {
+      setShowForm(false); setEditingOrder(null); sampleOverrideRef.current = false;
     },
   });
-  const updateStatus = trpc.order.updateStatus.useMutation({
-    onSuccess: () => {
-      utils.order.list.invalidate();
-      utils.order.getStats.invalidate();
-    },
-  });
-  const deleteOrder = trpc.order.delete.useMutation({
-    onSuccess: () => utils.order.list.invalidate(),
-  });
-  const updateStockQty = trpc.stock.updateQuantity.useMutation({
-    onSuccess: () => utils.stock.list.invalidate(),
-  });
-
-  const [formData, setFormData] = useState({
-    customerId: "",
-    deliveryDate: "",
-    deliveryAddress: "",
-    paymentTerms: "cod",
-    priceTier: "wholesale",
-    notes: "",
-    orderType: "order",
-    items: [{ stockItemId: "", quantity: 1, unitPrice: 0 }],
-  });
-  const [approvalInfo, setApprovalInfo] = useState<any | null>(null);
-  const sampleOverrideRef = useRef(false);
-
-  const totalValue = useMemo(
-    () =>
-      (orders || [])
-        .filter((o: any) => o.orderType !== "quote")
-        .reduce((sum: number, o: any) => sum + (o.total || 0), 0),
-    [orders]
-  );
-
-  const formatCurrency = (value: number) =>
-    value.toLocaleString("en-ZA", { style: "currency", currency: "ZAR" });
-
-  function getCustomer(order: any) {
-    return (customers || []).find((c: any) => c.id === order.customerId);
-  }
-
-  const PRICING_RULES: Record<string, Record<string, number>> = {
-    wholesale: { wholesale: 1.0, semi_wholesale: 1.0, retail: 1.0, corporate: 1.0 },
-    semi_wholesale: { wholesale: 0, semi_wholesale: 1.0, retail: 1.0, corporate: 1.0 },
-    retail: { wholesale: 0, semi_wholesale: 0.25, retail: 1.0, corporate: 1.0 },
-    corporate: { wholesale: 0, semi_wholesale: 0, retail: 0, corporate: 1.0 },
-  };
-
-  function getEffectiveTier(orderTier: string, customerTier: string) {
-    const rule = PRICING_RULES[orderTier] || PRICING_RULES.wholesale;
-    const allowed = Object.keys(rule).filter((k) => rule[k] > 0);
-    if (allowed.includes(customerTier)) return customerTier;
-    return allowed[0];
-  }
-
-  const activeRules = (orderTier: string) =>
-    Object.entries(PRICING_RULES[orderTier] || PRICING_RULES.wholesale)
-      .filter(([, v]) => v > 0)
-      .map(([k]) => k);
-
-  const canPlaceOrder = () => {
-    if (!formData.customerId || !formData.deliveryDate || formData.items.length === 0)
-      return false;
-    const customer = customers?.find((c: any) => c.id === formData.customerId);
-    if (!customer) return false;
-    return formData.items.every((item) => {
-      if (!item.stockItemId || !item.quantity || item.quantity <= 0) return false;
-      const stockItem = stockItems?.find((s: any) => s.id === item.stockItemId);
-      if (!stockItem) return false;
-      const effectiveTier = getEffectiveTier(
-        formData.priceTier,
-        customer.priceTier || "wholesale"
-      );
-      const price = (stockItem.tiers as any)?.[effectiveTier];
-      if (price == null || price === 0) return false;
-      const available = stockItem.quantity * (stockItem.unitSize || 1);
-      return item.quantity <= available;
-    });
-  };
-
-  const canEditOrderBasic = () => {
-    if (!formData.customerId || !formData.deliveryDate || formData.items.length === 0)
-      return false;
-    const customer = customers?.find((c: any) => c.id === formData.customerId);
-    if (!customer) return false;
-    return formData.items.every((item) => {
-      if (!item.stockItemId || !item.quantity || item.quantity <= 0) return false;
-      const stockItem = stockItems?.find((s: any) => s.id === item.stockItemId);
-      if (!stockItem) return false;
-      const effectiveTier = getEffectiveTier(
-        formData.priceTier,
-        customer.priceTier || "wholesale"
-      );
-      const price = (stockItem.tiers as any)?.[effectiveTier];
-      if (price == null || price === 0) return false;
-      const available = stockItem.quantity * (stockItem.unitSize || 1);
-      return item.quantity <= available;
-    });
-  };
-
-  const orderNeedsApproval = (order: any) => {
-    if (order.status !== "pending" || order.orderType === "quote") return false;
-    const customer = getCustomer(order);
-    if (!customer) return false;
-    if (order.priceTier === "corporate") {
-      return (order.items || []).some((item: any) => {
-        const stockItem = stockItems?.find((s: any) => s.id === item.stockItemId);
-        if (!stockItem) return false;
-        const effectiveTier = getEffectiveTier(
-          order.priceTier,
-          customer.priceTier || "wholesale"
-        );
-        const tierPrice = (stockItem.tiers as any)?.[effectiveTier];
-        if (tierPrice == null) return false;
-        return item.unitPrice < tierPrice * 0.95;
-      });
-    }
-    if (order.priceTier === "wholesale" && (customer.priceTier || "wholesale") !== "wholesale") {
-      return (order.items || []).some((item: any) => {
-        const stockItem = stockItems?.find((s: any) => s.id === item.stockItemId);
-        if (!stockItem) return false;
-        const effectiveTier = getEffectiveTier(
-          order.priceTier,
-          customer.priceTier || "wholesale"
-        );
-        const tierPrice = (stockItem.tiers as any)?.[effectiveTier];
-        if (tierPrice == null) return false;
-        return item.unitPrice < tierPrice * 0.95;
-      });
-    }
-    return false;
-  };
-
-  const addApprovalRecord = async (order: any, reason: string) => {
-    try {
-      const raw = localStorage.getItem("sgf_orders");
-      if (!raw) return;
-      const allOrders = JSON.parse(raw);
-      const idx = allOrders.findIndex((o: any) => o.id === order.id);
-      if (idx < 0) return;
-      const approvals = allOrders[idx].approvals || [];
-      approvals.push({
-        timestamp: new Date().toISOString(),
-        approvedBy: user?.name || "Unknown",
-        reason,
-      });
-      allOrders[idx] = { ...allOrders[idx], approvals, approved: true };
-      localStorage.setItem("sgf_orders", JSON.stringify(allOrders));
-      const { reloadFromStorage } = await import("@/lib/dataService");
-      reloadFromStorage(["sgf_orders"]);
-      const { pushOrder } = await import("@/lib/firebaseSync");
-      await pushOrder(allOrders[idx]);
-      window.dispatchEvent(
-        new CustomEvent("firebaseDataReceived", {
-          detail: { type: "orders", count: 1 },
-        })
-      );
+  const convertQuoteToOrder = trpc.order.convertQuoteToOrder.useMutation({
+    onSuccess: async (data) => {
+      reloadFromStorage();
       await utils.order.list.invalidate();
-    } catch (e) {
-      console.warn("[Orders] addApprovalRecord:", e);
-    }
-  };
-
-  const convertQuote = (quote: any) => {
-    const newOrder = {
-      ...quote,
-      orderType: "order",
-      status: "pending",
-      orderNumber: `ORD-${new Date().getFullYear()}${String(new Date().getMonth() + 1).padStart(2, "0")}${String(new Date().getDate()).padStart(2, "0")}-${Math.floor(Math.random() * 900000 + 100000)}`,
-      deliveryDate: new Date().toISOString().split("T")[0],
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-      convertedFromQuote: quote.orderNumber,
-    };
-    delete (newOrder as any).id;
-    createOrder.mutate(newOrder);
-    updateStatus.mutate({ id: quote.id, status: "converted" });
-  };
-
-  const resetForm = () => {
-    setFormData({
-      customerId: "",
-      deliveryDate: "",
-      deliveryAddress: "",
-      paymentTerms: "cod",
-      priceTier: "wholesale",
-      notes: "",
-      orderType: "order",
-      items: [{ stockItemId: "", quantity: 1, unitPrice: 0 }],
-    });
-    setApprovalInfo(null);
-  };
-
-  const handleSubmit = async (e: React.FormEvent, forceBelowCorporate = false) => {
-    e.preventDefault();
-    const customer = customers?.find((c: any) => c.id === formData.customerId);
-    if (!customer) return;
-
-    const items = formData.items.map((item) => {
-      const stockItem = stockItems?.find((s: any) => s.id === item.stockItemId);
-      const effectiveTier = getEffectiveTier(
-        formData.priceTier,
-        customer.priceTier || "wholesale"
-      );
-      return {
-        stockItemId: item.stockItemId,
-        quantity: item.quantity,
-        unitPrice:
-          item.unitPrice ||
-          (stockItem?.tiers as any)?.[effectiveTier] ||
-          0,
-        productName: stockItem?.name || "Unknown",
-        productCode: stockItem?.code || "N/A",
-        unit: stockItem?.unit || "each",
-        unitLabel: stockItem?.unitLabel || "",
-      };
-    });
-
-    const subtotal = items.reduce((sum, item) => sum + item.unitPrice * item.quantity, 0);
-    const vatAmount = subtotal * 0.15;
-    const total = subtotal + vatAmount;
-
-    const isSample = formData.orderType === "sample";
-    const orderNumber = isSample
-      ? `SMP-${new Date().getFullYear()}${String(new Date().getMonth() + 1).padStart(2, "0")}${String(new Date().getDate()).padStart(2, "0")}-${Math.floor(Math.random() * 900000 + 100000)}`
-      : `ORD-${new Date().getFullYear()}${String(new Date().getMonth() + 1).padStart(2, "0")}${String(new Date().getDate()).padStart(2, "0")}-${Math.floor(Math.random() * 900000 + 100000)}`;
-
-    // Check for below-corporate pricing when order tier is corporate
-    if (formData.priceTier === "corporate") {
-      const hasBelowCorporate = items.some((item: any) => {
-        const stockItem = stockItems?.find((s: any) => s.id === item.stockItemId);
-        if (!stockItem) return false;
-        const corporatePrice = (stockItem.tiers as any)?.corporate;
-        return corporatePrice != null && item.unitPrice < corporatePrice;
-      });
-      if (hasBelowCorporate && !forceBelowCorporate) {
-        setApprovalInfo({ type: "below_corporate" });
-        return;
+      await utils.order.getStats.invalidate();
+      await utils.salesRep.getStats.invalidate();
+      await utils.salesRep.getSalesBreakdown.invalidate();
+      await utils.stock.search.invalidate();
+      await utils.stock.list.invalidate();
+      await utils.stock.getStats.invalidate();
+      await utils.invoice.list.invalidate();
+      if (data?.order) {
+        alert(`Quote converted to order ${data.order.orderNumber} successfully!`);
       }
-    }
+    },
+    onError: (err: any) => {
+      alert("Failed to convert quote: " + (err.message || "Unknown error"));
+    },
+  });
 
-    const orderData = {
-      ...formData,
-      customerId: Number(formData.customerId),
-      items,
-      subtotal,
-      vatAmount,
-      total,
-      orderNumber,
-      salesRepName: customer.salesRepName || user?.name || "",
-      createdBy: user?.name || "",
-      status: formData.orderType === "quote" ? "pending" : "pending",
-      deliveryAddress:
-        formData.deliveryAddress || customer.physicalAddress || "",
-    };
+  // Build committed stock map: for each product, total qty in non-delivered/cancelled orders
+  const committedStock = useMemo(() => {
+    const map: Record<number, number> = {};
+    (orders || [])
+      .filter((o) => o.status !== "delivered" && o.status !== "cancelled" && o.status !== "sample_delivered")
+      .flatMap((o) => o.items || [])
+      .forEach((item: any) => { map[item.stockItemId] = (map[item.stockItemId] || 0) + (item.quantity || 0); });
+    return map;
+  }, [orders]);
 
-    if (editingOrder) {
-      updateOrder.mutate({ id: editingOrder.id, ...orderData });
-    } else {
-      createOrder.mutate(orderData);
-    }
+  // Available = current SOH (stock already deducted at order creation).
+  // Stock is physically deducted in order.create and stays deducted through
+  // the entire lifecycle. Only cancelled orders restore stock.
+  // committedStock is used for display/info only, NOT for availability calc.
+  const availableStock = useMemo(() => {
+    const map: Record<number, number> = {};
+    (stockItems || []).forEach((s) => {
+      map[s.id] = s.quantity || 0;
+    });
+    return map;
+  }, [stockItems]);
 
-    // Stock deduction for non-quote orders
-    if (!isSample && formData.orderType !== "quote") {
-      items.forEach((item) => {
-        const stockItem = stockItems?.find((s: any) => s.id === item.stockItemId);
-        if (stockItem) {
-          const newQty =
-            stockItem.quantity - Math.ceil(item.quantity / (stockItem.unitSize || 1));
-          if (newQty >= 0) {
-            updateStockQty.mutate({ id: stockItem.id, quantity: newQty });
-          }
-        }
+  // For each product, get the active order statuses consuming that stock
+  const productOrderStatuses = useMemo(() => {
+    const map: Record<number, Array<{ orderNumber: string; status: string; qty: number }>> = {};
+    (orders || [])
+      .filter((o) => o.status !== "delivered" && o.status !== "cancelled" && o.status !== "sample_delivered")
+      .forEach((o) => {
+        (o.items || []).forEach((item: any) => {
+          if (!map[item.stockItemId]) map[item.stockItemId] = [];
+          map[item.stockItemId].push({ orderNumber: o.orderNumber, status: o.status, qty: item.quantity });
+        });
       });
-    }
-  };
+    return map;
+  }, [orders]);
 
-  const duplicateOrder = (order: any) => {
-    const newOrder = {
-      ...order,
-      status: "pending",
-      orderNumber: `ORD-${new Date().getFullYear()}${String(new Date().getMonth() + 1).padStart(2, "0")}${String(new Date().getDate()).padStart(2, "0")}-${Math.floor(Math.random() * 900000 + 100000)}`,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    };
-    delete (newOrder as any).id;
-    delete (newOrder as any).approvals;
-    delete (newOrder as any).approved;
-    delete (newOrder as any).deliveredAt;
-    delete (newOrder as any).deliverySignature;
-    delete (newOrder as any).deliveryPhotos;
-    createOrder.mutate(newOrder);
-  };
+  // TAB1 FOR APPROVAL: an order needs approval if a Super Admin override was used at
+  // placement (adminApproved / superAdminOverride flags) or any item was priced below
+  // the corporate floor. Auto-detected from existing data — no new fields needed.
+  // Delivered/cancelled orders no longer need approval.
+  function orderNeedsApproval(o: any): boolean {
+    if (!o || o.orderType === "quote") return false;
+    if (["delivered", "cancelled", "sample_delivered"].includes(o.status)) return false;
+    if ((o as any).adminApproved || (o as any).superAdminOverride) return true;
+    return ((o as any).items || []).some((it: any) => {
+      if (!it.unitPrice || it.unitPrice <= 0) return false;
+      const stock = (stockItems || []).find((s: any) => Number(s.id) === Number(it.stockItemId));
+      if (!stock) return false;
+      const conversion = it.conversion || 1;
+      const floor = Number(stock.corporatePrice || 0) * conversion;
+      return floor > 0 && it.unitPrice < floor * 0.99;
+    });
+  }
 
-  const handleDelete = (order: any) => {
-    if (confirm(`Delete order ${order.orderNumber}?`)) {
-      deleteOrder.mutate({ id: order.id });
-    }
-  };
-
+  // Live counts for the queue tab badges
   const queueCounts = useMemo(() => {
     const list = (orders || []) as any[];
     return {
-      approval: list.filter((o) => orderNeedsApproval(o)).length,
-      pending: list.filter((o) => o.status === "pending" && o.orderType !== "quote").length,
-      picking: list.filter((o) => o.status === "picking").length,
-      ready: list.filter((o) => o.status === "ready").length,
+      approval: list.filter(orderNeedsApproval).length,
+      pending: list.filter((o: any) => o.status === "pending").length,
+      picking: list.filter((o: any) => o.status === "picking").length,
+      ready: list.filter((o: any) => o.status === "ready").length,
     };
-  }, [orders, stockItems, customers]);
+  }, [orders, stockItems]);
 
-  const queueTabs = [
-    { key: "approval", label: "For Approval" },
-    { key: "pending", label: "Pending" },
-    { key: "picking", label: "Picking | Picklist" },
-    { key: "ready", label: "Ready for Delivery" },
-    { key: "all", label: "All Orders" },
-  ];
+  function resetForm() {
+    setFormData({ customerId: 0, orderType: "regular", paymentTerms: "cod", priceTier: "wholesale", deliveryAddress: "", deliveryDate: "", notes: "", items: [] });
+    setCustomerSearch("");
+    setShowCustomerDropdown(false);
+    setAdminOverride(false);
+    setAdminPin("");
+  }
 
-  const viewFilters = [
-    { key: "all", label: "All" },
-    { key: "delivered", label: "Delivered" },
-    { key: "cancelled", label: "Cancelled" },
-    { key: "sample", label: "Samples" },
-    { key: "quotes", label: "Quotes" },
-  ];
+  function getTierPrice(stockItemId: number | string, tier?: string): number {
+    const stock = (stockItems || []).find((s) => String(s.id) === String(stockItemId));
+    if (!stock) return 0;
+    // Sample orders ALWAYS use corporate price tier regardless of formData.priceTier
+    const effectiveTier = formData.orderType === "sample" ? "corporate" : (tier || formData.priceTier);
+    let rawPrice: number;
+    switch (effectiveTier) {
+      case "corporate": rawPrice = Number(stock.corporatePrice); break;
+      case "bulk": rawPrice = Number(stock.bulkPrice); break;
+      case "retail": rawPrice = Number(stock.retailPrice); break;
+      default: rawPrice = Number(stock.wholesalePrice); break;
+    }
+    // If loaded price is 0 or missing, fall back to STATIC_PRODUCTS (source of truth)
+    if (!Number.isFinite(rawPrice) || rawPrice <= 0) {
+      let staticProd = (staticData.STATIC_PRODUCTS || []).find((p: any) => String(p.id) === String(stockItemId) || p.productCode === stock.productCode || (stock.productName && p.productName && String(p.productName).toLowerCase().trim() === String(stock.productName).toLowerCase().trim()));
+      // Renamed-format fallback: productCode may hold the static name (e.g. "20 MEGA LONG VALUE")
+      // with color appended to productName (e.g. "MEGA LONG VALUE Brown")
+      if (!staticProd && stock.productCode) {
+        const codeNorm = String(stock.productCode).toLowerCase().trim().replace(/\s+/g, " ");
+        const colorNorm = String(stock.color || "").toLowerCase().trim();
+        staticProd = (staticData.STATIC_PRODUCTS || []).find((p: any) =>
+          String(p.productName || "").toLowerCase().trim().replace(/\s+/g, " ") === codeNorm &&
+          (!colorNorm || String(p.color || "").toLowerCase().trim() === colorNorm)
+        );
+      }
+      if (staticProd) {
+        switch (effectiveTier) {
+          case "corporate": rawPrice = Number(staticProd.corporatePrice); break;
+          case "bulk": rawPrice = Number(staticProd.bulkPrice); break;
+          case "retail": rawPrice = Number(staticProd.retailPrice); break;
+          default: rawPrice = Number(staticProd.wholesalePrice); break;
+        }
+      }
+    }
+    return rawPrice;
+  }
 
-  const printOrder = (order: any) => {
+  function getEffectivePrice(stockItemId: number | string, customPrice?: number): number {
+    if (customPrice && customPrice > 0) return customPrice;
+    // Sample orders must ALWAYS use corporate price — never special/customer prices
+    if (formData.orderType === "sample") {
+      return getTierPrice(stockItemId);
+    }
+    const sp = (customerSpecialPrices || []).find((p: any) => String(p.stockItemId) === String(stockItemId));
+    if (sp) return Number(sp.specialPrice);
+    return getTierPrice(stockItemId);
+  }
+
+  function handleCustomerSelect(cid: number | string) {
+    const customer = (Array.isArray(customers) ? customers : []).find((c) => String(c.id) === String(cid));
+    if (!customer) return; // Guard: if customer not found, don't corrupt form
+    setFormData({ ...formData, customerId: Number(cid) || 0,
+      priceTier: (customer.priceTier as any) || "wholesale",
+      paymentTerms: (customer.paymentTerms as any) || "cod",
+      deliveryAddress: customer.physicalAddress || "",
+      // Only clear items when creating a NEW order — preserve items when editing
+      items: editingOrder ? formData.items : [],
+    });
+    setCustomerSearch(customer.name || "");
+    setShowCustomerDropdown(false);
+  }
+
+  function handleOpenCustomerDropdown() {
+    setShowCustomerDropdown(true);
+    setCustomerSearch("");
+    setTimeout(() => customerInputRef.current?.focus(), 50);
+  }
+
+  const filteredCustomers = useMemo(() => {
+    // Defensive: ensure customers is always an array
+    const raw = Array.isArray(customers) ? customers : [];
+    // Deduplicate by customerCode or id so Firebase-sync duplicates don't break the dropdown
+    const dedupedMap = new Map<string, any>();
+    for (const c of raw) {
+      if (!c) continue;
+      const key = (c.customerCode || "").toString().trim().toLowerCase() || String(c.id);
+      if (!key || key === "undefined" || key === "null") continue;
+      dedupedMap.set(key, c);
+    }
+    const list = Array.from(dedupedMap.values()).sort((a: any, b: any) => a.name?.localeCompare(b.name || "") || 0);
+    if (!showCustomerDropdown) return [];
+    const q = (customerSearch || "").toString().toLowerCase().trim();
+    if (!q || q.length < 1) return list;
+    return list.filter((c) =>
+      (c.name || "").toString().toLowerCase().includes(q) ||
+      (c.customerCode || "").toString().toLowerCase().includes(q) ||
+      (c.city || "").toString().toLowerCase().includes(q)
+    );
+  }, [customers, customerSearch, showCustomerDropdown]);
+
+  function handleAddItem() { setFormData({ ...formData, items: [...formData.items, { stockItemId: 0, quantity: 1 }] }); }
+  function handleRemoveItem(index: number) { setFormData({ ...formData, items: formData.items.filter((_, i) => i !== index) }); }
+
+  const handleUpdateItem = (index: number, field: string, value: number | string) => {
+    setFormData((prev) => {
+      const updated = [...prev.items];
+      updated[index] = { ...updated[index], [field]: value };
+      if (field === "stockItemId" && Number(value) > 0) {
+        const product = (stockItems || []).find((s) => String(s.id) === String(value));
+        const units = product?.sellingUnits || [];
+        if (units.length > 0) {
+          updated[index].unit = units[0].unit;
+          updated[index].conversion = units[0].conversion;
+          updated[index].unitLabel = units[0].label;
+        } else {
+          updated[index].unit = "each";
+          updated[index].conversion = 1;
+          updated[index].unitLabel = "Each";
+        }
+        if (prev.orderType === "sample" && !sampleOverrideRef.current) updated[index].quantity = 1;
+      }
+      if (prev.orderType === "sample" && field === "quantity" && Number(value) > 1 && !sampleOverrideRef.current) {
+        updated[index].quantity = 1;
+      }
+      return { ...prev, items: updated };
+    });
+  };
+
+  function canEditOrderBasic(): { valid: boolean; error?: string } {
+    // Basic validation for admin editing existing orders — no stock check
+    const validItems = formData.items.filter((i) => Number(i.stockItemId) > 0 && Number(i.quantity) > 0);
+    if (validItems.length === 0) return { valid: false, error: "Add at least one item" };
+    if (Number(formData.customerId) === 0) return { valid: false, error: "Select a customer" };
+    return { valid: true };
+  }
+
+  function canPlaceOrder(): { valid: boolean; error?: string; warning?: string } {
+    const validItems = formData.items.filter((i) => Number(i.stockItemId) > 0 && Number(i.quantity) > 0);
+    if (validItems.length === 0) return { valid: false, error: "Add at least one item" };
+    if (Number(formData.customerId) === 0) return { valid: false, error: "Select a customer" };
+    // Quotes don't deduct stock — skip stock validation
+    if (formData.orderType === "quote") return { valid: true };
+    for (const item of validItems) {
+      const stockId = Number(item.stockItemId);
+      const avail = availableStock[stockId] || 0;
+      const conversion = item.conversion || 1;
+      const requestedQty = Number(item.quantity) * conversion;
+      if (avail <= 0) { const s = (stockItems || []).find((x) => Number(x.id) === stockId); return { valid: false, error: `${s?.productName || "Product"} is OUT OF STOCK.` }; }
+      if (formData.orderType === "sample") {
+        // When editing, exclude the current order from the duplicate check
+        const existing = (orders || []).some((o) => 
+          o.id !== editingOrder?.id && // Exclude the order being edited
+          Number(o.customerId) === Number(formData.customerId) && 
+          o.orderType === "sample" && 
+          o.items?.some((it: any) => Number(it.stockItemId) === stockId)
+        );
+        if (existing && !sampleOverrideRef.current) { const s = (stockItems || []).find((x) => Number(x.id) === stockId); return { valid: false, error: `Customer already sampled ${s?.productName || "this product"}. Only Super Admin can override.` }; }
+        if (Number(item.quantity) > 1 && !sampleOverrideRef.current) return { valid: false, error: "Sample orders: 1 unit per product max. Only Super Admin can override." };
+      } else { if (requestedQty > avail) { const s = (stockItems || []).find((x) => Number(x.id) === stockId); return { valid: false, error: `Insufficient stock for ${s?.productName || "product"}. Available: ${avail} kg, Requested: ${requestedQty} kg (${item.quantity} ${item.unitLabel || "units"})` }; } }
+    }
+
+    // CUSTOMER ACCOUNT CHECK: validate active status, credit limit, COD overdue
+    const customer = (customers || []).find((c) => String(c.id) === String(formData.customerId));
+    if (customer) {
+      // CUSTOMER COMPLETENESS CHECK: until COMPLETENESS_HARDEN_DATE this only WARNS
+      // (grace period so reps can keep trading while records are cleaned up); on/after
+      // that date it becomes a hard block. Applies to ALL order types so the office
+      // always has a cell number, delivery address, email and VAT status on file.
+      // Only Super Admin can override (same pattern as other account checks).
+      const missing: string[] = [];
+      if (!customer.phone || !String(customer.phone).trim()) missing.push("Cell phone number");
+      if (!customer.physicalAddress || !String(customer.physicalAddress).trim()) missing.push("Delivery address");
+      if (!customer.email || !String(customer.email).trim()) missing.push("Email address");
+      const hasVatNumber = customer.vatNumber && String(customer.vatNumber).trim();
+      const vatExemptTicked = customer.vatExempt === true;
+      const notVatRegisteredTicked = (customer as any).notVatRegistered === true;
+      if (!hasVatNumber && !vatExemptTicked && !notVatRegisteredTicked) missing.push("VAT number (or tick 'No VAT number' / 'Not VAT registered with SARS' on the Customer page)");
+      if (missing.length > 0 && !(isSuperAdmin && adminOverride)) {
+        const hardBlockActive = new Date() >= new Date(COMPLETENESS_HARDEN_DATE + "T00:00:00");
+        if (hardBlockActive) {
+          return { valid: false, error: `CUSTOMER RECORD INCOMPLETE — update the Customer page first:\n${missing.map((m) => "  • " + m).join("\n")}\n\nOnly Super Admin can override this block.` };
+        }
+        // GRACE PERIOD (until COMPLETENESS_HARDEN_DATE): warn but allow the order
+        return { valid: true, warning: `CUSTOMER RECORD INCOMPLETE — order allowed during the grace period (hard block from ${new Date(COMPLETENESS_HARDEN_DATE + "T00:00:00").toLocaleDateString("en-ZA")}):\n${missing.map((m) => "  • " + m).join("\n")}\n\nPlease update the Customer page.` };
+      }
+      // Delivery date is required for all order types (orders, samples, quotes)
+      if (!formData.deliveryDate) {
+        return { valid: false, error: "Please select a Delivery Date for this order." };
+      }
+      // Check inactive
+      if (customer.isActive === false && !(isSuperAdmin && adminOverride)) {
+        return { valid: false, error: `Customer account is INACTIVE. Only Super Admin can place orders for inactive customers.` };
+      }
+      // Check credit limit (non-COD only)
+      const creditLimit = Number(customer.creditLimit || 0);
+      if (creditLimit > 0 && formData.paymentTerms !== "cod") {
+        const outstanding = (invoices || [])
+          .filter((inv: any) => inv.customerId == customer.id && inv.status !== "cancelled" && (inv.balanceDue || 0) > 0.01)
+          .reduce((sum: number, inv: any) => sum + (inv.balanceDue || 0), 0);
+        if (outstanding >= creditLimit && !(isSuperAdmin && adminOverride)) {
+          return { valid: false, error: `Credit limit exceeded. Limit: R ${creditLimit.toFixed(2)}, Outstanding: R ${outstanding.toFixed(2)}. Only Super Admin can override.` };
+        }
+      }
+      // Check COD overdue (2 days) — skip for sample orders (samples are free,
+      // no payment terms apply)
+      if (formData.paymentTerms === "cod" && formData.orderType !== "sample") {
+        const twoDaysAgo = new Date(Date.now() - 2 * 86400000);
+        const unpaidCOD = (invoices || [])
+          .filter((inv: any) => {
+            if (inv.customerId != customer.id) return false;
+            if (inv.status === "cancelled") return false;
+            if ((inv.balanceDue || 0) <= 0.01) return false;
+            return new Date(inv.invoiceDate || inv.createdAt) < twoDaysAgo;
+          });
+        if (unpaidCOD.length > 0 && !(isSuperAdmin && adminOverride)) {
+          const totalUnpaid = unpaidCOD.reduce((s: number, inv: any) => s + (inv.balanceDue || 0), 0);
+          return { valid: false, error: `COD account has unpaid invoices older than 2 days (R ${totalUnpaid.toFixed(2)}). Settle in full before placing new orders. Only Super Admin can override.` };
+        }
+      }
+    }
+
+    // OPEN ORDER CHECK: Block if customer already has an open order (pending/picking/ready)
+    // Super Admin can override. Skipped when editing an existing order.
+    // Sample orders are always allowed (free samples, no payment risk).
+    if (!editingOrder && formData.orderType !== "sample") {
+      const openStatuses = ["pending", "picking", "ready"];
+      const openOrders = (orders || []).filter((o: any) =>
+        Number(o.customerId) === Number(formData.customerId) &&
+        openStatuses.includes(o.status) &&
+        o.orderType !== "quote"
+      );
+      if (openOrders.length > 0 && !(isSuperAdmin && adminOverride)) {
+        const o = openOrders[0];
+        const items = o.items?.length || 0;
+        const total = Number(o.total || 0).toFixed(2);
+        const date = o.createdAt ? new Date(o.createdAt).toLocaleDateString("en-ZA") : "";
+        const list = openOrders.map((oo: any) =>
+          `  ${oo.orderNumber || oo.id} — ${oo.status?.toUpperCase()} — ${oo.items?.length || 0} items — R${Number(oo.total || 0).toFixed(2)} — ${oo.createdAt ? new Date(oo.createdAt).toLocaleDateString("en-ZA") : ""}`
+        ).join("\n");
+        return {
+          valid: false,
+          error: `CUSTOMER HAS OPEN ORDER${openOrders.length > 1 ? "S" : ""}:\n${list}\n\nEdit the existing order or get Super Admin approval to place another.`
+        };
+      }
+    }
+
+    // ZERO AMOUNT VALIDATION: Calculate running total — reject if R0
+    if (formData.orderType !== "sample" && formData.orderType !== "quote") {
+      let runningSubtotal = 0;
+      for (const item of validItems) {
+        const stock = (stockItems || []).find((s) => Number(s.id) === Number(item.stockItemId));
+        const conversion = item.conversion || 1;
+        const basePrice = getEffectivePrice(item.stockItemId);
+        const unitPrice = item.unitPrice && item.unitPrice > 0 ? item.unitPrice : basePrice * conversion;
+        runningSubtotal += unitPrice * item.quantity;
+      }
+      const runningTotal = runningSubtotal * 1.15;
+      if (runningTotal <= 0) {
+        return { valid: false, error: "Order total is R0.00. Please enter a valid unit price for each item before placing the order." };
+      }
+
+      // BELOW-CORPORATE VALIDATION: Check custom prices against corporate floor
+      const belowItems: string[] = [];
+      for (const item of validItems) {
+        // Only check items where a custom price was explicitly entered (> 0)
+        if (item.unitPrice && item.unitPrice > 0) {
+          const stock = (stockItems || []).find((s) => Number(s.id) === Number(item.stockItemId));
+          if (stock) {
+            const conversion = item.conversion || 1;
+            const corporateFloor = Number(stock.corporatePrice || 0) * conversion;
+            if (corporateFloor > 0 && item.unitPrice < corporateFloor * 0.99) {
+              belowItems.push(`${stock.productName}: R${item.unitPrice.toFixed(2)} (floor R${corporateFloor.toFixed(2)})`);
+            }
+          }
+        }
+      }
+      if (belowItems.length > 0 && !(canApproveBelowCorporate && adminOverride)) {
+        return { valid: false, error: `PRICE BELOW CORPORATE FLOOR:\n${belowItems.join("\n")}\n\nOnly David (Super Admin) can approve below-corporate pricing. Adjust the price to the corporate floor or contact David.` };
+      }
+    }
+
+    // SUPER ADMIN PIN VALIDATION: if override checkbox is checked, require valid PIN
+    if (adminOverride) {
+      if (!adminPin || adminPin.trim().length === 0) {
+        return { valid: false, error: "Please enter your admin PIN to approve this order." };
+      }
+      // Resolve PIN from multiple sources (cloud-first: Firebase may not have pin field synced)
+      let effectivePin = "";
+      // 1. sgf_users in localStorage (Firebase-synced users) — HIGHEST priority (user may have changed PIN)
+      try {
+        const rawUsers = localStorage.getItem("sgf_users");
+        if (rawUsers) {
+          const allUsers = JSON.parse(rawUsers);
+          const dbUser = allUsers.find((u: any) =>
+            String(u.id) === String(user?.id) ||
+            (u.name && user?.name && u.name.toLowerCase() === user.name.toLowerCase())
+          );
+          if (dbUser?.pin != null) effectivePin = String(dbUser.pin);
+        }
+      } catch { /* ignore */ }
+      // 2. Direct localStorage read for currently logged-in user (bypasses React state / tRPC cache)
+      if (!effectivePin) {
+        try {
+          const demoStr = localStorage.getItem("demo_user");
+          if (demoStr) {
+            const demo = JSON.parse(demoStr);
+            if (String(demo?.id) === String(user?.id) && demo.pin != null) {
+              effectivePin = String(demo.pin);
+            }
+          }
+        } catch { /* ignore */ }
+      }
+      // 3. Hardcoded defaults — ONLY as fallback if no stored PIN exists
+      if (!effectivePin) {
+        const DEFAULT_USERS = [
+          { id: 1, name: "Collin", pin: "2580" },
+          { id: 2, name: "Adeli", pin: "1111" },
+          { id: 3, name: "Inhouse", pin: "2222" },
+          { id: 4, name: "Michael", pin: "3333" },
+          { id: 5, name: "Nkosana", pin: "4444" },
+          { id: 6, name: "Tebogo Bila", pin: "6666" },
+          { id: 7, name: "Aggie", pin: "1018" },
+          { id: 8, name: "Ronald", pin: "2581" },
+          { id: 9, name: "Jolene", pin: "7777" },
+          { id: 10, name: "David", pin: "8888" },
+        ];
+        const defaultUser = DEFAULT_USERS.find((u) =>
+          String(u.id) === String(user?.id) ||
+          (u.name && user?.name && u.name.toLowerCase() === user.name.toLowerCase())
+        );
+        if (defaultUser) effectivePin = defaultUser.pin;
+      }
+      if (String(adminPin).trim() !== String(effectivePin).trim()) {
+        return { valid: false, error: "Incorrect admin PIN. Please enter your correct PIN to approve this order." };
+      }
+    }
+
+    return { valid: true };
+  }
+
+  function handleSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    // When editing ANY order, use basic validation (no stock check, no duplicate checks)
+    // Stock was already deducted when order was created; we're just updating details
+    const check = editingOrder ? canEditOrderBasic() : canPlaceOrder();
+    if (!check.valid) { alert(check.error); return; }
+    const validItems = formData.items.filter((i) => Number(i.stockItemId) > 0 && Number(i.quantity) > 0);
+    // CRITICAL FIX: Coerce IDs to numbers because Firebase returns them as strings.
+    // tRPC Zod schema expects numbers; without coercion, client-side validation
+    // fails silently (no onError), making the Place Order button appear to do nothing.
+    const payload: any = {
+      customerId: Number(formData.customerId) || 0,
+      orderType: formData.orderType,
+      paymentTerms: formData.paymentTerms,
+      priceTier: formData.priceTier,
+      deliveryAddress: formData.deliveryAddress,
+      deliveryDate: formData.deliveryDate || null,
+      notes: formData.notes,
+      items: validItems.map((item) => ({
+        stockItemId: Number(item.stockItemId) || 0,
+        quantity: formData.orderType === "sample" && !sampleOverrideRef.current ? 1 : Number(item.quantity) || 0,
+        unitPrice: formData.orderType === "sample" ? 0 : (item.unitPrice && item.unitPrice > 0 ? item.unitPrice : undefined),
+        unit: item.unit || "each",
+        conversion: item.conversion || 1,
+        unitLabel: item.unitLabel || "Each"
+      }))
+    };
+    // Only set salesRepName on NEW orders. On edit, preserve original.
+    // Use the customer's assigned sales rep, not the logged-in user.
+    if (!editingOrder) {
+      const customer = (customers || []).find((c) => String(c.id) === String(formData.customerId));
+      payload.salesRepName = customer?.salesRepName || user?.name || "";
+      // Pass admin override flag for below-corporate pricing approval
+      if (adminOverride) {
+        payload.adminApproved = true;
+      }
+      // Pass super admin override for customer blocking (inactive, credit limit, COD overdue)
+      if (isSuperAdmin && adminOverride) {
+        payload.superAdminOverride = true;
+      }
+    }
+    if (editingOrder) {
+      updateOrder.mutate({ id: editingOrder.id, data: payload });
+    } else {
+      createOrder.mutate(payload);
+    }
+  }
+
+  function startEditOrder(order: any) {
+    setEditingOrder(order);
+    sampleOverrideRef.current = order?.orderType === "sample" && user?.role === "super_admin";
+    setAdminOverride(false);
+    setAdminPin("");
+    setFormData({
+      customerId: order.customerId, orderType: order.orderType || "regular",
+      paymentTerms: order.paymentTerms || "cod", priceTier: order.priceTier || "wholesale",
+      deliveryAddress: order.deliveryAddress || "", deliveryDate: order.deliveryDate || "", notes: order.notes || "",
+      items: (order.items || []).map((it: any) => ({ stockItemId: it.stockItemId, quantity: it.quantity, unitPrice: it.unitPrice, unit: it.unit || "each", conversion: it.conversion || 1, unitLabel: it.unitLabel || "Each" })),
+    });
+    // Pre-fill customer search with existing customer name so field is not blank
+    const cust = (customers || []).find((c) => c.id === order.customerId);
+    setCustomerSearch(cust?.name || "");
+    setShowForm(true);
+  }
+
+  function canEditOrder(order: any): boolean {
+    // ONLY ADMIN can edit orders (admin or super_admin).
+    // Sales reps can NO LONGER edit their own orders — they must contact admin.
+    // Quotes: only admin can edit while in draft or sent status.
+    if (order.orderType === "quote") {
+      if (order.status === "converted" || order.status === "rejected") return false;
+      return isAdmin;
+    }
+    // Admin can edit ANY order (including delivered/cancelled/sample_delivered)
+    return isAdmin;
+  }
+
+  function canCancelOrder(order: any): boolean {
+    // ONLY ADMIN can cancel orders.
+    // Sales reps can NO LONGER cancel orders — they must contact admin.
+    // Quotes: only admin can reject while in draft or sent status.
+    if (order.orderType === "quote") {
+      if (order.status === "converted" || order.status === "rejected") return false;
+      return isAdmin;
+    }
+    // Admin can cancel ANY non-cancelled order
+    return isAdmin && order.status !== "cancelled";
+  }
+
+  function canProgressOrder(order: any): boolean {
+    // Quotes don't use the normal order status flow
+    if (order.orderType === "quote") return false;
+    // ONLY ADMIN can click status buttons (Mark Picking / Mark Ready / Mark Delivered)
+    if (!isAdmin) return false;
+    if (order.status === "delivered" || order.status === "cancelled") return false;
+    return true;
+  }
+
+  function getCustomer(order: any) {
+    return (customers || []).find((c) => c.id === order.customerId);
+  }
+
+  function printPickingSlip(order: any) {
     const cfg = getCompanyConfig((order.company || "sgf") as any);
     const customer = getCustomer(order);
-    const isSample = order.orderType === "sample";
-    const orderDate = new Date(order.createdAt);
-    const html = `
-<!DOCTYPE html>
-<html><head><title>Order ${order.orderNumber}</title>
+    const matchedInvoice = (invoices || []).find((i: any) => i.orderId == order.id);
+    const invoiceNumber = matchedInvoice?.invoiceNumber || "N/A";
+    const logoUrl = `${window.location.origin}${cfg.logoUrl}`;
+    const now = new Date();
+    const fmtDate = (d: any) => {
+      try { const x = d instanceof Date ? d : new Date(d); if (isNaN(x.getTime())) return "N/A"; const m = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"]; return `${x.getDate()} ${m[x.getMonth()]} ${x.getFullYear()}`; } catch { return "N/A"; }
+    };
+    const fmtDateTime = (d: any) => {
+      try { const x = d instanceof Date ? d : new Date(d); if (isNaN(x.getTime())) return "N/A"; const m = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"]; return `${x.getDate()} ${m[x.getMonth()]} ${x.getFullYear()}, ${String(x.getHours()).padStart(2,"0")}:${String(x.getMinutes()).padStart(2,"0")}`; } catch { return "N/A"; }
+    };
+    const printedAt = fmtDateTime(now);
+    const printWindow = window.open("", "_blank");
+    if (!printWindow) return;
+    printWindow.document.write(`
+<html><head><title>Picking Slip - ${order.orderNumber}</title>
 <style>
-  body { font-family: Arial, sans-serif; margin: 40px; color: #333; font-size: 12px; }
-  .header { text-align: center; margin-bottom: 20px; border-bottom: 2px solid ${cfg.documentColor}; padding-bottom: 15px; }
-  .logo-img { max-height: 60px; max-width: 200px; object-fit: contain; margin-bottom: 8px; }
-  .logo-fallback { font-size: 24px; font-weight: bold; color: ${cfg.documentColor}; letter-spacing: 2px; margin-bottom: 8px; display: none; }
-  .company-name { font-size: 20px; font-weight: bold; color: ${cfg.documentColor}; }
-  .subtitle { font-size: 11px; color: #666; margin-top: 3px; }
-  .doc-title { text-align: center; font-size: 16px; font-weight: bold; margin: 20px 0 15px; color: ${cfg.documentColor}; letter-spacing: 1px; }
-  .info-section { display: grid; grid-template-columns: 1fr 1fr; gap: 15px; margin-bottom: 20px; }
-  .info-box { border: 1px solid #ddd; padding: 10px; border-radius: 4px; }
-  .info-label { font-weight: bold; font-size: 10px; color: #888; text-transform: uppercase; margin-bottom: 3px; }
-  .info-value { font-size: 12px; }
-  table { width: 100%; border-collapse: collapse; margin: 15px 0; }
-  th { background: ${cfg.documentColor}; color: white; padding: 8px; text-align: left; font-size: 11px; }
-  td { padding: 8px; border-bottom: 1px solid #eee; }
-  .totals { margin-left: auto; width: 250px; margin-top: 15px; }
-  .total-row { display: flex; justify-content: space-between; padding: 5px 0; }
-  .total-final { font-weight: bold; font-size: 14px; border-top: 2px solid #333; margin-top: 5px; padding-top: 8px; }
-  .badge { display: inline-block; padding: 4px 12px; border-radius: 12px; font-size: 11px; font-weight: bold; }
-  .sample-badge { background: #fff3cd; color: #856404; border: 1px solid #ffeaa7; }
-  .notes { margin-top: 15px; padding: 10px; background: #fff8e1; border-left: 3px solid ${cfg.documentColor}; font-style: italic; }
-  .footer { margin-top: 30px; padding-top: 15px; border-top: 1px solid #ddd; font-size: 10px; color: #666; text-align: center; }
-  .footer-banking { margin-top: 10px; font-size: 11px; }
-  .footer-banking strong { color: #333; }
-  .terms { margin-top: 15px; font-size: 10px; color: #666; }
-  .terms strong { color: #333; }
-  .terms ol { margin: 5px 0 0 20px; padding: 0; }
-  .terms li { margin-bottom: 3px; }
+  @media print { body { padding: 0; } .no-print { display: none; } }
+  body { font-family: Arial, sans-serif; padding: 30px; max-width: 800px; margin: 0 auto; color: #333; }
+  .header { text-align: center; margin-bottom: 20px; border-bottom: 3px solid ${cfg.documentColor}; padding-bottom: 15px; }
+  .logo-img { height: 55px; margin-bottom: 4px; }
+  .logo-fallback { font-size: 28px; font-weight: bold; color: ${cfg.documentColor}; letter-spacing: 1px; display: none; }
+  .subtitle { color: #666; font-size: 12px; margin-top: 4px; }
+  .doc-title { text-align: center; color: ${cfg.documentColor}; font-size: 22px; font-weight: bold; margin: 15px 0; letter-spacing: 2px; }
+  .info-section { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 20px; padding: 15px; background: #f9f9f9; border-radius: 8px; }
+  .label { font-size: 10px; color: #888; text-transform: uppercase; letter-spacing: 1px; }
+  .value { font-size: 14px; font-weight: 600; margin-top: 3px; color: #222; }
+  .inv-num { color: ${cfg.documentColor}; font-size: 16px; }
+  table { width: 100%; border-collapse: collapse; margin-top: 15px; }
+  th { background: ${cfg.documentColor}; color: white; padding: 12px; text-align: left; font-size: 11px; text-transform: uppercase; letter-spacing: 1px; }
+  td { padding: 12px; border-bottom: 1px solid #e0e0e0; font-size: 13px; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 10px; font-weight: bold; text-transform: uppercase; }
+  .badge-sample { background: #FFF3E0; color: #E65100; }
+  .footer { margin-top: 40px; border-top: 2px solid ${cfg.documentColor}; padding-top: 20px; }
+  .signatures { display: grid; grid-template-columns: 1fr 1fr; gap: 40px; margin-top: 20px; }
+  .sig-line { border-bottom: 1px solid #333; height: 40px; margin-top: 8px; }
+  .sig-label { font-size: 11px; color: #666; margin-top: 6px; }
 </style></head><body>
   <div class="header">
-    <img class="logo-img" src="${cfg.logo}" onerror="this.style.display='none';document.getElementById('logo-fb').style.display='block'" />
+    <img class="logo-img" src="${logoUrl}" onerror="this.style.display='none';document.getElementById('logo-fb').style.display='block'" />
     <div id="logo-fb" class="logo-fallback">${cfg.name}</div>
-    <div class="subtitle">${cfg.address.street}, ${cfg.address.city}, ${cfg.address.province} ${cfg.address.postalCode}</div>
-    <div class="subtitle">${cfg.contact.email} &middot; Tel: ${cfg.contact.phone}</div>
+    <div class="subtitle">${cfg.address.street}, ${cfg.address.city}, ${cfg.address.province} ${cfg.address.postalCode} &middot; ${cfg.contact.email}</div>
+    <div class="subtitle">Tel: ${cfg.contact.phone}</div>
   </div>
-  <div class="doc-title">${isSample ? "SAMPLE ORDER" : "ORDER CONFIRMATION"}</div>
+  <div class="doc-title">FACTORY PICKING SLIP</div>
+  <div style="text-align:center;margin-bottom:10px;font-size:11px;color:#888;">Printed: ${printedAt}</div>
   <div style="text-align:center;margin-bottom:15px;">
-    ${isSample ? '<span class="badge sample-badge">SAMPLE — NO CHARGE</span>' : ''}
+    <span class="badge ${order.orderType === "sample" ? "badge-sample" : ""}">${order.orderType === "sample" ? "SAMPLE ORDER — NO CHARGE" : `PRICE TIER: ${(order.priceTier || "WHOLESALE").toUpperCase()}`}</span>
   </div>
   <div class="info-section">
-    <div class="info-box">
-      <div class="info-label">Order Number</div>
-      <div class="info-value" style="color:${cfg.documentColor};font-weight:bold;font-size:14px;">${order.orderNumber}</div>
-      <div class="info-label" style="margin-top:8px;">Date</div>
-      <div class="info-value">${formatDate(orderDate)}</div>
-      <div class="info-label" style="margin-top:8px;">Delivery Date</div>
-      <div class="info-value">${formatDate(new Date(order.deliveryDate))}</div>
-      <div class="info-label" style="margin-top:8px;">Payment Terms</div>
-      <div class="info-value">${order.paymentTerms === "cod" ? "Cash on Delivery" : order.paymentTerms === "7_days" ? "7 Days" : order.paymentTerms === "14_days" ? "14 Days" : order.paymentTerms === "30_days" ? "30 Days" : order.paymentTerms || "N/A"}</div>
-    </div>
-    <div class="info-box">
-      <div class="info-label">Customer</div>
-      <div class="info-value"><strong>${customer?.name || "N/A"}</strong></div>
-      <div class="info-label" style="margin-top:8px;">Customer Code</div>
-      <div class="info-value">${customer?.customerCode || "N/A"}</div>
-      <div class="info-label" style="margin-top:8px;">Contact Person</div>
-      <div class="info-value">${customer?.contactPerson || "N/A"}</div>
-      <div class="info-label" style="margin-top:8px;">Phone</div>
-      <div class="info-value">${customer?.phone || "N/A"}</div>
-    </div>
-  </div>
-  <div class="info-box" style="margin-bottom:15px;">
-    <div class="info-label">Delivery Address</div>
-    <div class="info-value">${order.deliveryAddress || customer?.physicalAddress || "N/A"}${customer?.city ? `, ${customer.city}` : ""}</div>
+    <div class="info-block"><div class="label">Invoice Number</div><div class="value inv-num">${invoiceNumber}</div></div>
+    <div class="info-block"><div class="label">Order Number</div><div class="value">${order.orderNumber}</div></div>
+    <div class="info-block"><div class="label">Date</div><div class="value">${fmtDate(order.createdAt)}</div></div>
+    <div class="info-block"><div class="label">Sales Rep</div><div class="value" style="color:${cfg.documentColor};font-weight:700;">${customer?.salesRepName || order.salesRepName || "N/A"}</div></div>
+    <div class="info-block"><div class="label">Customer</div><div class="value">${customer?.name || "N/A"}</div></div>
+    <div class="info-block"><div class="label">Customer Code</div><div class="value">${customer?.customerCode || "N/A"}</div></div>
+    <div class="info-block"><div class="label">Contact Person</div><div class="value">${customer?.contactPerson || "N/A"}</div></div>
+    <div class="info-block"><div class="label">Phone</div><div class="value">${customer?.phone || "N/A"}</div></div>
+    <div class="info-block" style="grid-column: 1 / -1;"><div class="label">Delivery Address</div><div class="value">${order.deliveryAddress || customer?.physicalAddress || "N/A"}${customer?.city ? `, ${customer.city}` : ""}</div></div>
+    ${order.notes ? `<div class="info-block" style="grid-column: 1 / -1;"><div class="label">Notes</div><div class="value" style="font-style:italic;color:#888;">${order.notes}</div></div>` : ""}
   </div>
   <table>
-    <thead><tr><th>Product Code</th><th>Product Name</th><th style="text-align:right;">Qty</th><th style="text-align:right;">Unit Price</th><th style="text-align:right;">Line Total</th></tr></thead>
+    <thead><tr><th>Product Code</th><th>Product Name</th><th>Qty</th></tr></thead>
     <tbody>
-      ${order.items?.map((item: any) => `
-        <tr>
-          <td>${item.productCode || "N/A"}</td>
-          <td><strong>${item.productName || "Unknown"}</strong>${item.unitLabel ? `<br/><span style="color:#888;font-size:9px;">${item.unitLabel}</span>` : ""}</td>
-          <td style="text-align:center;font-weight:bold;">${item.quantity}</td>
-          <td style="text-align:right;">R ${safeNum(item.unitPrice).toFixed(2)}</td>
-          <td style="text-align:right;font-weight:600;">R ${safeNum(item.lineTotal).toFixed(2)}</td>
-        </tr>
-      `).join("") || ""}
-    </tbody>
-  </table>
-  <div class="totals">
-    <div class="total-row"><span>Subtotal</span><span>R ${safeNum(order.subtotal).toFixed(2)}</span></div>
-    <div class="total-row"><span>VAT (15%)</span><span>R ${safeNum(order.vatAmount).toFixed(2)}</span></div>
-    <div class="total-row total-final"><span>${isSample ? "ORDER TOTAL (SAMPLE)" : "ORDER TOTAL"}</span><span>R ${safeNum(order.total).toFixed(2)}</span></div>
-  </div>
-  ${isSample ? `<div style="margin-top:15px;padding:10px;background:#fff3cd;border:1px solid #ffeaa7;border-radius:4px;font-size:11px;color:#856404;"><strong>NOTE:</strong> This is a sample order. No charge will be applied to the customer's account.</div>` : ""}
-  ${order.notes ? `<div class="notes"><strong>Notes:</strong> ${order.notes}</div>` : ""}
-  <div class="footer">
-    <div class="footer-banking">
-      <strong>Banking Details:</strong> ${cfg.banking.bankName} &middot; Acc: ${cfg.banking.accountNumber} &middot; Branch: ${cfg.banking.branchCode}<br/>
-      <span style="font-size:10px;">Please use your customer code as reference</span>
-    </div>
-    <div style="margin-top:10px;">
-      ${cfg.legalName} &middot; ${cfg.address.street}, ${cfg.address.city}, ${cfg.address.province}, ${cfg.address.postalCode}<br/>
-      ${cfg.contact.email} &middot; Tel: ${cfg.contact.phone}<br/>
-      <em>Thank you for your business!</em>
-    </div>
-  </div>
-  <div class="terms">
-    <strong>Terms &amp; Conditions:</strong>
-    <ol>
-      <li>Payment is due within the agreed payment terms.</li>
-      <li>Prices are subject to change without notice.</li>
-      <li>Goods remain the property of ${cfg.name} until paid in full.</li>
-      <li>Returns accepted within 7 days with prior authorization.</li>
-      <li>Delivery times are estimates and may vary.</li>
-    </ol>
-  </div>
-  <script>
-    window.onload = function() { window.print(); }
-  </script>
-</body></html>`;
-    printDocument(`Order ${order.orderNumber}`, html);
-  };
-
-  const printPickingSlip = (order: any) => {
-    const cfg = getCompanyConfig((order.company || "sgf") as any);
-    const customer = getCustomer(order);
-    const orderDate = new Date(order.createdAt);
-    const html = `
-<!DOCTYPE html>
-<html><head><title>Picking Slip ${order.orderNumber}</title>
-<style>
-  body { font-family: Arial, sans-serif; margin: 30px; color: #333; font-size: 12px; }
-  .header { text-align: center; margin-bottom: 15px; }
-  .company { font-size: 18px; font-weight: bold; color: ${cfg.documentColor}; }
-  .doc-title { text-align: center; font-size: 16px; font-weight: bold; margin: 15px 0; color: ${cfg.documentColor}; letter-spacing: 1px; }
-  .info { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 15px; font-size: 11px; }
-  .info div { padding: 5px; }
-  .label { font-weight: bold; color: #888; font-size: 10px; text-transform: uppercase; }
-  table { width: 100%; border-collapse: collapse; margin: 15px 0; }
-  th { background: ${cfg.documentColor}; color: white; padding: 8px; text-align: left; font-size: 11px; }
-  td { padding: 8px; border-bottom: 1px solid #eee; }
-  .checkbox { width: 18px; height: 18px; border: 2px solid #333; display: inline-block; vertical-align: middle; }
-  .footer { margin-top: 20px; padding-top: 10px; border-top: 1px solid #ddd; font-size: 10px; color: #666; }
-</style></head><body>
-  <div class="header">
-    <div class="company">${cfg.name}</div>
-    <div style="font-size:11px;color:#666;">${cfg.address.street}, ${cfg.address.city}</div>
-  </div>
-  <div class="doc-title">PICKING SLIP</div>
-  <div class="info">
-    <div><span class="label">Order Number:</span> ${order.orderNumber}</div>
-    <div><span class="label">Date:</span> ${formatDate(orderDate)}</div>
-    <div><span class="label">Customer:</span> ${customer?.name || "N/A"}</div>
-    <div><span class="label">Delivery Date:</span> ${formatDate(new Date(order.deliveryDate))}</div>
-  </div>
-  <table>
-    <thead><tr><th style="width:30px;">Picked</th><th>Product Code</th><th>Product Name</th><th style="text-align:right;">Qty</th></tr></thead>
-    <tbody>
-      ${order.items?.map((item: any) => `
-        <tr>
-          <td style="text-align:center;"><span class="checkbox"></span></td>
-          <td>${item.productCode || "N/A"}</td>
-          <td><strong>${item.productName || "Unknown"}</strong></td>
-          <td style="text-align:right;font-weight:bold;">${item.quantity}</td>
-        </tr>
-      `).join("") || ""}
+      ${order.items?.map((item: any) => `<tr><td>${item.productCode}</td><td>${item.productName}</td><td style="font-weight:bold;font-size:16px;">${item.quantity}${item.unitLabel ? ` <span style="color:#888;font-size:10px;">${item.unitLabel}</span>` : ""}</td></tr>`).join("") || ""}
     </tbody>
   </table>
   <div class="footer">
-    <p><strong>Instructions:</strong> Please pick items carefully and verify quantities. Mark items as picked on the system when complete.</p>
+    <div class="signatures">
+      <div><div class="label">Picked By (Name & Signature)</div><div class="sig-line"></div><div class="sig-label">Print name and sign</div></div>
+      <div><div class="label">Time Completed</div><div class="sig-line"></div><div class="sig-label">Date & Time order was picked</div></div>
+    </div>
+    <div style="margin-top:30px;text-align:center;font-size:10px;color:#999;">This is an internal factory document. Prices are not shown. For office use only.</div>
   </div>
   <script>
-    window.onload = function() { window.print(); }
+    (function(){
+      var done=false;
+      function printIt(){ if(!done){ done=true; setTimeout(function(){ window.print(); }, 200); } }
+      if(document.readyState==='complete') printIt();
+      else window.onload=printIt;
+      setTimeout(printIt, 2000);
+    })();
   </script>
-</body></html>`;
-    printDocument(`Picking Slip ${order.orderNumber}`, html);
-  };
+</body></html>`);
+    printWindow.document.close();
+  }
 
-  // Bulk consolidated picklist: merges all orders in Picking status into a
-  // single product-by-product list for the factory floor.
-  const printConsolidatedPicklist = () => {
+  /** Print ONE consolidated picklist covering ALL orders currently in Picking.
+   *  Factory-floor copy: product totals first (pick by product), then per-order breakdown. */
+  function printConsolidatedPicklist() {
+    const pickingOrders = ((orders || []) as any[]).filter((o: any) => o.status === "picking");
+    if (pickingOrders.length === 0) { alert("No orders in Picking right now."); return; }
     const cfg = getCompanyConfig("sgf");
-    const pickingOrders = ((orders || []) as any[]).filter(
-      (o) => o.orderType !== "quote" && o.status === "picking"
-    );
-    if (pickingOrders.length === 0) return;
-
-    // Merge items across orders: product code -> total qty, then per-order detail
-    const totals = new Map<string, { name: string; qty: number }>();
-    pickingOrders.forEach((o) =>
-      (o.items || []).forEach((it: any) => {
-        const key = it.productCode || it.productName || "unknown";
-        const cur = totals.get(key) || { name: it.productName || key, qty: 0 };
-        cur.qty += Number(it.quantity || 0);
-        totals.set(key, cur);
-      })
-    );
-    const totalRows = Array.from(totals.entries()).map(([code, v]) => ({
-      productCode: code,
-      productName: v.name,
-      qty: v.qty,
-    }));
-
-    const html = `
-<!DOCTYPE html>
+    const logoUrl = `${window.location.origin}${cfg.logoUrl}`;
+    // Group quantities by product across all picking orders
+    const totals: Record<string, { productName: string; productCode: string; qty: number }> = {};
+    for (const o of pickingOrders) {
+      for (const it of o.items || []) {
+        const key = `${it.productCode || it.stockItemId}||${it.productName}`;
+        if (!totals[key]) totals[key] = { productName: it.productName || "Unknown", productCode: it.productCode || "", qty: 0 };
+        totals[key].qty += Number(it.quantity) || 0;
+      }
+    }
+    const totalRows = Object.values(totals).sort((a, b) => a.productName.localeCompare(b.productName));
+    const printedAt = new Date().toLocaleString("en-ZA", { dateStyle: "medium", timeStyle: "short" });
+    const printWindow = window.open("", "_blank");
+    if (!printWindow) return;
+    printWindow.document.write(`
 <html><head><title>Consolidated Picklist</title>
 <style>
-  body { font-family: Arial, sans-serif; margin: 30px; color: #333; font-size: 12px; }
-  .header { text-align: center; margin-bottom: 15px; }
-  .company { font-size: 18px; font-weight: bold; color: ${cfg.documentColor}; }
-  .doc-title { text-align: center; font-size: 16px; font-weight: bold; margin: 15px 0; color: ${cfg.documentColor}; letter-spacing: 1px; }
-  .section-title { font-size: 13px; font-weight: bold; margin: 15px 0 8px; padding: 6px 10px; background: #f5f5f5; border-left: 3px solid ${cfg.documentColor}; }
-  table { width: 100%; border-collapse: collapse; margin: 10px 0; }
-  th { background: ${cfg.documentColor}; color: white; padding: 8px; text-align: left; font-size: 11px; }
-  td { padding: 8px; border-bottom: 1px solid #eee; }
-  .order-head { font-weight: bold; background: #f9f9f9; padding: 8px; margin-top: 10px; border-left: 3px solid #333; }
-  .order-meta { font-size: 10px; color: #666; padding: 4px 8px; }
-  .checkbox { width: 18px; height: 18px; border: 2px solid #333; display: inline-block; vertical-align: middle; }
-  .qty { font-weight: bold; }
-  .footer { margin-top: 20px; padding-top: 10px; border-top: 1px solid #ddd; font-size: 10px; color: #666; }
+  @media print { body { padding: 0; } }
+  body { font-family: Arial, sans-serif; padding: 30px; max-width: 800px; margin: 0 auto; color: #333; }
+  .header { text-align: center; margin-bottom: 20px; border-bottom: 3px solid ${cfg.documentColor}; padding-bottom: 15px; }
+  .logo-img { height: 55px; margin-bottom: 4px; }
+  .logo-fallback { font-size: 28px; font-weight: bold; color: ${cfg.documentColor}; letter-spacing: 1px; display: none; }
+  .subtitle { color: #666; font-size: 12px; margin-top: 4px; }
+  .doc-title { text-align: center; color: ${cfg.documentColor}; font-size: 22px; font-weight: bold; margin: 15px 0; letter-spacing: 2px; }
+  table { width: 100%; border-collapse: collapse; margin-top: 15px; }
+  th { background: ${cfg.documentColor}; color: white; padding: 10px; text-align: left; font-size: 11px; text-transform: uppercase; letter-spacing: 1px; }
+  td { padding: 10px; border-bottom: 1px solid #e0e0e0; font-size: 13px; }
+  .qty { font-weight: bold; font-size: 15px; }
+  .section-title { margin-top: 28px; font-size: 13px; font-weight: bold; color: ${cfg.documentColor}; text-transform: uppercase; letter-spacing: 1px; border-bottom: 2px solid ${cfg.documentColor}; padding-bottom: 4px; }
+  .order-head { font-size: 12px; font-weight: bold; margin-top: 14px; color: #222; }
+  .order-meta { font-size: 11px; color: #888; margin-bottom: 4px; }
+  .sig { margin-top: 40px; display: grid; grid-template-columns: 1fr 1fr; gap: 40px; }
+  .sig-line { border-bottom: 1px solid #333; height: 40px; }
+  .sig-label { font-size: 11px; color: #666; margin-top: 6px; }
+  .footer-note { margin-top: 30px; text-align: center; font-size: 10px; color: #999; }
 </style></head><body>
   <div class="header">
-    <div class="company">${cfg.name}</div>
-    <div style="font-size:11px;color:#666;">${cfg.address.street}, ${cfg.address.city}</div>
+    <img class="logo-img" src="${logoUrl}" onerror="this.style.display='none';document.getElementById('logo-fb').style.display='block'" />
+    <div id="logo-fb" class="logo-fallback">${cfg.name}</div>
+    <div class="subtitle">${cfg.address.street}, ${cfg.address.city}, ${cfg.address.province} ${cfg.address.postalCode} &middot; ${cfg.contact.email}</div>
+    <div class="subtitle">Tel: ${cfg.contact.phone}</div>
   </div>
   <div class="doc-title">CONSOLIDATED PICKLIST</div>
-  <div style="text-align:center;margin-bottom:10px;font-size:11px;color:#666;">
-    ${pickingOrders.length} order(s) &middot; Printed ${new Date().toLocaleString("en-ZA", { dateStyle: "medium", timeStyle: "short" })}
-  </div>
+  <div style="text-align:center;margin-bottom:10px;font-size:11px;color:#888;">Printed: ${printedAt} &middot; ${pickingOrders.length} order(s) in picking</div>
 
   <div class="section-title">Pick by product — total quantities</div>
   <table>
@@ -645,19 +1128,150 @@ export default function OrdersPage() {
     <table>
       <thead><tr><th>Product Code</th><th>Product Name</th><th style="text-align:right;">Qty</th></tr></thead>
       <tbody>
-        ${(o.items || []).map((it: any) => `<tr><td>${it.productCode || "N/A"}</td><td>${it.productName || "Unknown"}</td><td style="text-align:right;">${it.quantity}</td></tr>`).join("")}
+        ${(o.items || []).map((it: any) => `<tr><td>${it.productCode || ""}</td><td>${it.productName || "Unknown"}</td><td class="qty" style="text-align:right;">${it.quantity}${it.unitLabel ? ` <span style="color:#888;font-size:10px;">${it.unitLabel}</span>` : ""}</td></tr>`).join("")}
       </tbody>
     </table>
   `).join("")}
+
+  <div class="sig">
+    <div><div class="sig-line"></div><div class="sig-label">Picked By (Name &amp; Signature)</div></div>
+    <div><div class="sig-line"></div><div class="sig-label">Time Completed</div></div>
+  </div>
+  <div class="footer-note">Internal factory document. Prices are not shown. For office use only.</div>
+  <script>
+    (function(){ var done=false; function printIt(){ if(!done){ done=true; setTimeout(function(){ window.print(); }, 200); } } if(document.readyState==='complete') printIt(); else window.onload=printIt; setTimeout(printIt, 2000); })();
+  </script>
+</body></html>`);
+    printWindow.document.close();
+  }
+
+  /** Print a professional quote document on Supreme Global Foods stationery */
+  function printQuote(order: any) {
+    const cfg = getCompanyConfig((order.company || "sgf") as any);
+    const customer = getCustomer(order);
+    const logoUrl = `${window.location.origin}${cfg.logoUrl}`;
+    const fmtDate = (d: any) => {
+      try { const x = d instanceof Date ? d : new Date(d); if (isNaN(x.getTime())) return "N/A"; const m = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"]; return `${x.getDate()} ${m[x.getMonth()]} ${x.getFullYear()}`; } catch { return "N/A"; }
+    };
+    const orderDate = new Date(order.createdAt || Date.now());
+    const validUntil = new Date(orderDate);
+    validUntil.setDate(validUntil.getDate() + 30);
+    const w = window.open("", "_blank");
+    if (!w) return;
+    w.document.write(`
+<html><head><title>Quote - ${order.orderNumber}</title>
+<style>
+  @page { size: A4; margin: 10mm; }
+  @media print { body { padding: 0; } .no-print { display: none; } }
+  body { font-family: Arial, sans-serif; padding: 20px; max-width: 800px; margin: 0 auto; color: #333; }
+  .header { text-align: center; margin-bottom: 12px; border-bottom: 3px solid ${cfg.documentColor}; padding-bottom: 10px; }
+  .logo-img { height: 45px; margin-bottom: 2px; }
+  .logo-fallback { font-size: 24px; font-weight: bold; color: ${cfg.documentColor}; letter-spacing: 1px; display: none; }
+  .subtitle { color: #666; font-size: 11px; margin-top: 2px; }
+  .doc-title { text-align: center; color: ${cfg.documentColor}; font-size: 20px; font-weight: bold; margin: 10px 0; letter-spacing: 2px; }
+  .badge { display: inline-block; padding: 3px 10px; border-radius: 4px; font-size: 10px; font-weight: bold; text-transform: uppercase; background: #6366F1; color: white; }
+  .info-section { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 12px; padding: 10px; background: #f9f9f9; border-radius: 6px; }
+  .label { font-size: 9px; color: #888; text-transform: uppercase; letter-spacing: 1px; }
+  .value { font-size: 12px; font-weight: 600; margin-top: 2px; color: #222; }
+  .full-width { grid-column: 1 / -1; }
+  table { width: 100%; border-collapse: collapse; margin-top: 10px; }
+  th { background: ${cfg.documentColor}; color: white; padding: 8px; text-align: left; font-size: 10px; text-transform: uppercase; letter-spacing: 1px; }
+  td { padding: 8px; border-bottom: 1px solid #e0e0e0; font-size: 11px; }
+  .text-right { text-align: right; }
+  .totals { margin-top: 12px; padding: 10px; background: #fafafa; border-radius: 6px; border-left: 4px solid ${cfg.documentColor}; }
+  .total-row { display: flex; justify-content: space-between; padding: 4px 0; font-size: 12px; }
+  .total-final { font-size: 16px; font-weight: bold; color: ${cfg.documentColor}; border-top: 2px solid ${cfg.documentColor}; padding-top: 6px; margin-top: 4px; }
+  .terms { margin-top: 14px; padding: 10px; background: #f5f5f5; border-radius: 6px; }
+  .terms-title { font-size: 11px; font-weight: bold; color: ${cfg.documentColor}; text-transform: uppercase; letter-spacing: 1px; margin-bottom: 6px; }
+  .terms-text { font-size: 10px; color: #666; line-height: 1.5; }
+  .footer { margin-top: 16px; text-align: center; font-size: 10px; color: #999; border-top: 1px solid #e0e0e0; padding-top: 10px; }
+  .banking { margin-top: 12px; padding: 10px; background: #fafafa; border-radius: 6px; border: 1px solid #e0e0e0; }
+  .banking-title { font-size: 11px; font-weight: bold; color: ${cfg.documentColor}; text-transform: uppercase; letter-spacing: 1px; margin-bottom: 6px; }
+  .banking-row { display: grid; grid-template-columns: 120px 1fr; font-size: 11px; padding: 2px 0; }
+  .banking-label { color: #888; }
+  .banking-value { color: #333; font-weight: 600; }
+</style></head><body>
+  <div class="header">
+    <img class="logo-img" src="${logoUrl}" onerror="this.style.display='none';document.getElementById('logo-fb').style.display='block'" />
+    <div id="logo-fb" class="logo-fallback">${cfg.name}</div>
+    <div class="subtitle">${cfg.address.street}, ${cfg.address.city}, ${cfg.address.province} ${cfg.address.postalCode}</div>
+    <div class="subtitle">${cfg.contact.email} &middot; Tel: ${cfg.contact.phone}</div>
+  </div>
+  <div class="doc-title">QUOTATION</div>
+  <div style="text-align:center;margin-bottom:10px;"><span class="badge">QUOTE</span></div>
+  <div class="info-section">
+    <div><div class="label">Quote Number</div><div class="value" style="color:${cfg.documentColor};font-size:14px;">${order.orderNumber}</div></div>
+    <div><div class="label">Date</div><div class="value">${fmtDate(orderDate)}</div></div>
+    <div><div class="label">Printed</div><div class="value">${new Date().toLocaleString("en-ZA", { dateStyle: "medium", timeStyle: "short" })}</div></div>
+    <div><div class="label">Valid Until</div><div class="value" style="color:#6366F1;">${fmtDate(validUntil)}</div></div>
+    <div><div class="label">Prepared By</div><div class="value">${customer?.salesRepName || order.salesRepName || "N/A"}</div></div>
+    <div class="full-width" style="margin-top:4px;border-top:1px solid #e0e0e0;padding-top:8px;">
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+        <div>
+          <div class="label">Customer</div><div class="value">${customer?.name || "N/A"}</div>
+          <div class="label" style="margin-top:4px;">Customer Code</div><div class="value">${customer?.customerCode || "N/A"}</div>
+          <div class="label" style="margin-top:4px;">Contact Person</div><div class="value">${customer?.contactPerson || "N/A"}</div>
+          <div class="label" style="margin-top:4px;">Phone</div><div class="value">${customer?.phone || "N/A"}</div>
+        </div>
+        <div>
+          <div class="label">Delivery Address</div><div class="value">${order.deliveryAddress || customer?.physicalAddress || "N/A"}${customer?.city ? `, ${customer.city}` : ""}</div>
+          <div class="label" style="margin-top:4px;">Payment Terms</div><div class="value">${order.paymentTerms === "cod" ? "Cash on Delivery" : order.paymentTerms === "7_days" ? "7 Days" : order.paymentTerms === "14_days" ? "14 Days" : order.paymentTerms === "30_days" ? "30 Days" : order.paymentTerms || "N/A"}</div>
+          <div class="label" style="margin-top:4px;">Price Tier</div><div class="value">${(order.priceTier || "wholesale").toUpperCase()}</div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <table>
+    <thead><tr><th>Product Code</th><th>Product Name</th><th style="text-align:center;">Qty</th><th style="text-align:right;">Unit</th><th style="text-align:right;">Unit Price</th><th style="text-align:right;">Line Total</th></tr></thead>
+    <tbody>
+      ${order.items?.map((item: any) => `
+        <tr>
+          <td>${item.productCode || "N/A"}</td>
+          <td><strong>${item.productName || "Unknown"}</strong>${item.unitLabel ? `<br/><span style="color:#888;font-size:9px;">${item.unitLabel}</span>` : ""}</td>
+          <td style="text-align:center;font-weight:bold;">${item.quantity}</td>
+          <td style="text-align:right;">${item.unit || "each"}</td>
+          <td style="text-align:right;">R ${safeNum(item.unitPrice).toFixed(2)}</td>
+          <td style="text-align:right;font-weight:600;">R ${safeNum(item.lineTotal).toFixed(2)}</td>
+        </tr>
+      `).join("") || ""}
+    </tbody>
+  </table>
+  <div class="totals">
+    <div class="total-row"><span>Subtotal</span><span>R ${safeNum(order.subtotal).toFixed(2)}</span></div>
+    <div class="total-row"><span>VAT (15%)</span><span>R ${safeNum(order.vatAmount).toFixed(2)}</span></div>
+    <div class="total-row total-final"><span>QUOTE TOTAL</span><span>R ${safeNum(order.total).toFixed(2)}</span></div>
+  </div>
+  ${order.notes ? `<div style="margin-top:10px;padding:8px;background:#fff8e1;border-radius:6px;border-left:3px solid ${cfg.documentColor};"><div class="label">Notes</div><div style="font-size:11px;color:#666;font-style:italic;margin-top:2px;">${order.notes}</div></div>` : ""}
+  <div class="banking">
+    <div class="banking-title">Banking Details</div>
+    <div class="banking-row"><div class="banking-label">Bank Name</div><div class="banking-value">${banking?.bankName || "N/A"}</div></div>
+    <div class="banking-row"><div class="banking-label">Account Name</div><div class="banking-value">${banking?.accountName || "N/A"}</div></div>
+    <div class="banking-row"><div class="banking-label">Account Number</div><div class="banking-value">${banking?.accountNumber || "N/A"}</div></div>
+    <div class="banking-row"><div class="banking-label">Branch Code</div><div class="banking-value">${banking?.branchCode || "N/A"}</div></div>
+  </div>
+  <div class="terms">
+    <div class="terms-title">Terms &amp; Conditions</div>
+    <div class="terms-text">
+      1. This quotation is valid for 30 days from the date of issue.<br/>
+      2. Prices are subject to change after the validity period.<br/>
+      3. Stock availability is confirmed at the time of order placement.<br/>
+      4. Payment terms: ${order.paymentTerms === "cod" ? "Cash on Delivery" : order.paymentTerms === "7_days" ? "7 Days from invoice date" : order.paymentTerms === "14_days" ? "14 Days from invoice date" : order.paymentTerms === "30_days" ? "30 Days from invoice date" : "As agreed"}.<br/>
+      5. To accept this quote, please contact your sales representative or reply to this quotation.<br/>
+      6. VAT is included at 15% as per South African tax regulations.<br/>
+      7. Delivery address must be confirmed before dispatch.
+    </div>
+  </div>
   <div class="footer">
-    <p><strong>Instructions:</strong> Pick total quantities by product, then split per order below. Update the system as each order is completed.</p>
+    ${cfg.legalName} &middot; ${cfg.address.street}, ${cfg.address.city}, ${cfg.address.province}, ${cfg.address.postalCode}<br/>
+    ${cfg.contact.email} &middot; Tel: ${cfg.contact.phone}<br/>
+    <em>This is a quotation and not a tax invoice. No VAT registration number is shown on quotations.</em>
   </div>
   <script>
-    window.onload = function() { window.print(); }
+    (function(){ var done=false; function printIt(){ if(!done){ done=true; setTimeout(function(){ window.print(); }, 200); } } if(document.readyState==='complete') printIt(); else window.onload=printIt; setTimeout(printIt, 2000); })();
   </script>
-</body></html>`;
-    printDocument("Consolidated Picklist", html);
-  };
+</body></html>`);
+    w.document.close();
+  }
 
   /** Generate a mailto: link with quote summary for email sending */
   function sendQuoteEmail(order: any) {
@@ -873,7 +1487,7 @@ export default function OrdersPage() {
                       <div className="text-xs text-white font-body">{(order as any).salesRepName || (order as any).createdBy || "—"}</div>
                     </td>
                     <td className="p-4 text-sm text-[#8A8B8C] font-body cursor-pointer" onClick={() => setExpandedOrder(expandedOrder === order.id ? null : order.id)}>
-                      <div>{new Date(order.createdAt).toLocaleDateString("en-ZA")}</div>
+                      {new Date(order.createdAt).toLocaleDateString("en-ZA")}
                       <div className="text-[10px] text-[#5A5B5C]">{new Date(order.createdAt).toLocaleTimeString("en-ZA", { hour: "2-digit", minute: "2-digit" })}</div>
                     </td>
                     <td className="p-4 text-right text-sm text-white font-display cursor-pointer" onClick={() => setExpandedOrder(expandedOrder === order.id ? null : order.id)}>{order.items?.length || 0}</td>
@@ -883,230 +1497,185 @@ export default function OrdersPage() {
                     <td className="p-4 cursor-pointer" onClick={() => setExpandedOrder(expandedOrder === order.id ? null : order.id)}>
                       <span className="status-badge" style={{ backgroundColor: `${STATUS_LABELS[order.status]?.color}20`, color: STATUS_LABELS[order.status]?.color }}>{STATUS_LABELS[order.status]?.label || order.status}</span>
                       {((order as any).pickingStartedAt || (order as any).pickingCompletedAt) && (order.status === "picking" || order.status === "ready") && (
-                        <div className="text-[9px] text-[#5A5B5C] font-body mt-1" style={{ lineHeight: 1.4 }}>
+                        <div className="text-[10px] text-[#8A8B8C] font-body mt-1">
                           {(order as any).pickingStartedAt && <>pick {(order as any).pickingStartedBy ? `${(order as any).pickingStartedBy} ` : ""}{new Date((order as any).pickingStartedAt).toLocaleTimeString("en-ZA", { hour: "2-digit", minute: "2-digit" })}<br /></>}
                           {(order as any).pickingCompletedAt && <>done {new Date((order as any).pickingCompletedAt).toLocaleTimeString("en-ZA", { hour: "2-digit", minute: "2-digit" })}</>}
                         </div>
                       )}
                     </td>
                     <td className="p-4 text-right">
-                      <div className="flex items-center justify-end gap-1">
-                        <button onClick={() => setExpandedOrder(expandedOrder === order.id ? null : order.id)} className="p-1.5 rounded-md hover:bg-[#222324] cursor-pointer" title="View Details">
-                          <Eye className="w-4 h-4 text-[#8A8B8C] hover:text-white" />
-                        </button>
-                        {order.status === "pending" && (
+                      <div className="flex items-center justify-end gap-2 flex-wrap">
+                        {/* Status flow buttons for normal orders */}
+                        {canProgressOrder(order) && order.status === "pending" && (
+                          <button onClick={(e) => { e.stopPropagation(); updateStatus.mutate({ id: order.id, status: "picking" }); }} className="btn-primary text-xs"><Package className="w-3 h-3" /> Mark Picking</button>
+                        )}
+                        {canProgressOrder(order) && order.status === "picking" && (
+                          <button onClick={(e) => { e.stopPropagation(); updateStatus.mutate({ id: order.id, status: "ready" }); }} className="btn-primary text-xs"><CheckCircle className="w-3 h-3" /> Mark Ready</button>
+                        )}
+                        {canProgressOrder(order) && order.status === "ready" && (
+                          <button onClick={(e) => { e.stopPropagation(); updateStatus.mutate({ id: order.id, status: "delivered" }); }} className="btn-primary text-xs"><Truck className="w-3 h-3" /> Mark Delivered</button>
+                        )}
+                        {/* Quote actions */}
+                        {order.orderType === "quote" && order.status !== "converted" && order.status !== "rejected" && (
                           <>
-                            <button onClick={() => { setEditingOrder(order); const fd = { customerId: String(order.customerId), deliveryDate: order.deliveryDate || "", deliveryAddress: order.deliveryAddress || "", paymentTerms: order.paymentTerms || "cod", priceTier: order.priceTier || "wholesale", notes: order.notes || "", orderType: order.orderType || "order", items: order.items?.map((item: any) => ({ stockItemId: String(item.stockItemId), quantity: item.quantity, unitPrice: item.unitPrice })) || [] }; setFormData(fd); setShowForm(true); formRef.current?.scrollIntoView({ behavior: "smooth" }); }} className="p-1.5 rounded-md hover:bg-[#222324] cursor-pointer" title="Edit Order">
-                              <Edit className="w-4 h-4 text-[#8A8B8C] hover:text-white" />
-                            </button>
-                            <button onClick={() => duplicateOrder(order)} className="p-1.5 rounded-md hover:bg-[#222324] cursor-pointer" title="Duplicate Order">
-                              <Copy className="w-4 h-4 text-[#8A8B8C] hover:text-white" />
-                            </button>
+                            {order.status === "draft" && (
+                              <>
+                                <button onClick={(e) => { e.stopPropagation(); printQuote(order); }} className="btn-secondary text-xs" style={{ borderColor: "rgba(212,168,67,0.3)", color: "#D4A843" }}><Printer className="w-3 h-3" /> Print</button>
+                                <button onClick={(e) => { e.stopPropagation(); sendQuoteEmail(order); }} className="btn-secondary text-xs" style={{ borderColor: "rgba(99,102,241,0.3)", color: "#6366F1" }}><Mail className="w-3 h-3" /> Email</button>
+                                <button onClick={(e) => { e.stopPropagation(); if (confirm("Mark this quote as sent to customer?")) updateStatus.mutate({ id: order.id, status: "sent" }); }} className="btn-secondary text-xs" style={{ borderColor: "rgba(99,102,241,0.3)", color: "#6366F1" }}><FileText className="w-3 h-3" /> Send</button>
+                              </>
+                            )}
+                            {order.status === "sent" && (
+                              <>
+                                <button onClick={(e) => { e.stopPropagation(); printQuote(order); }} className="btn-secondary text-xs" style={{ borderColor: "rgba(212,168,67,0.3)", color: "#D4A843" }}><Printer className="w-3 h-3" /> Print</button>
+                                <button onClick={(e) => { e.stopPropagation(); sendQuoteEmail(order); }} className="btn-secondary text-xs" style={{ borderColor: "rgba(99,102,241,0.3)", color: "#6366F1" }}><Mail className="w-3 h-3" /> Email</button>
+                                <button onClick={(e) => { e.stopPropagation(); if (confirm("Mark this quote as accepted by customer?")) updateStatus.mutate({ id: order.id, status: "accepted" }); }} className="btn-secondary text-xs" style={{ borderColor: "rgba(34,197,94,0.3)", color: "#22C55E" }}><CheckCircle className="w-3 h-3" /> Accept</button>
+                                <button onClick={(e) => { e.stopPropagation(); if (confirm("Customer accepted the quote? Convert to order?")) convertQuoteToOrder.mutate({ quoteId: order.id }); }} className="btn-primary text-xs" style={{ backgroundColor: "#6366F1" }}><ShoppingBag className="w-3 h-3" /> Convert to Order</button>
+                              </>
+                            )}
+                            {order.status === "accepted" && (
+                              <>
+                                <button onClick={(e) => { e.stopPropagation(); printQuote(order); }} className="btn-secondary text-xs" style={{ borderColor: "rgba(212,168,67,0.3)", color: "#D4A843" }}><Printer className="w-3 h-3" /> Print</button>
+                                <button onClick={(e) => { e.stopPropagation(); sendQuoteEmail(order); }} className="btn-secondary text-xs" style={{ borderColor: "rgba(99,102,241,0.3)", color: "#6366F1" }}><Mail className="w-3 h-3" /> Email</button>
+                                <button onClick={(e) => { e.stopPropagation(); if (confirm("Convert this accepted quote to an order?")) convertQuoteToOrder.mutate({ quoteId: order.id }); }} className="btn-primary text-xs" style={{ backgroundColor: "#6366F1" }}><ShoppingBag className="w-3 h-3" /> Convert to Order</button>
+                              </>
+                            )}
                           </>
                         )}
-                        {order.status === "picking" && (
-                          <button onClick={() => printPickingSlip(order)} className="p-1.5 rounded-md hover:bg-[#222324] cursor-pointer" title="Print Picking Slip">
-                            <Printer className="w-4 h-4 text-[#8A8B8C] hover:text-white" />
-                          </button>
+                        {canEditOrder(order) && (
+                          <button onClick={(e) => { e.stopPropagation(); startEditOrder(order); }} className="p-1.5 rounded hover:bg-[#222324]" title="Edit order"><Pencil className="w-4 h-4 text-[#D4A843]" /></button>
                         )}
-                        {order.status === "ready" && (
-                          <>
-                            <button onClick={() => printOrder(order)} className="p-1.5 rounded-md hover:bg-[#222324] cursor-pointer" title="Print Order">
-                              <Printer className="w-4 h-4 text-[#8A8B8C] hover:text-white" />
-                            </button>
-                            <button onClick={() => updateStatus.mutate({ id: order.id, status: "delivered" })} className="p-1.5 rounded-md hover:bg-[#222324] cursor-pointer" title="Mark Delivered">
-                              <CheckCircle className="w-4 h-4 text-[#4ADE80]" />
-                            </button>
-                          </>
-                        )}
-                        <button onClick={() => handleDelete(order)} className="p-1.5 rounded-md hover:bg-[#222324] cursor-pointer" title="Delete">
-                          <Trash2 className="w-4 h-4 text-[#8A8B8C] hover:text-[#EF4444]" />
-                        </button>
+                        {expandedOrder === order.id ? <ChevronUp className="w-4 h-4 text-[#8A8B8C]" /> : <ChevronDown className="w-4 h-4 text-[#8A8B8C]" />}
                       </div>
                     </td>
                   </tr>
                   {expandedOrder === order.id && (
-                    <tr>
-                      <td colSpan={9} className="p-4 bg-[#0D0D0E]">
-                        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                    <tr><td colSpan={8} className="p-0">
+                      <div className="p-6" style={{ backgroundColor: "#0A0A0B" }}>
+                        {/* Status flow indicator */}
+                        <div className="flex items-center gap-2 mb-4 p-3 rounded-lg" style={{ backgroundColor: "#0A0A0B" }}>
+                          {order.orderType === "quote" ? (
+                            // Quote status flow
+                            ["draft", "sent", "accepted", "converted"].map((s, i, arr) => {
+                              const isCurrent = order.status === s;
+                              const isPast = ["sent", "accepted", "converted"].indexOf(order.status) > ["draft", "sent", "accepted", "converted"].indexOf(s);
+                              const colors: Record<string, string> = { draft: "#8A8B8C", sent: "#6366F1", accepted: "#4ADE80", converted: "#D4A843" };
+                              return (
+                                <div key={s} className="flex items-center gap-2">
+                                  <span className="text-xs font-body px-3 py-1 rounded-full" style={{ backgroundColor: isCurrent ? `${colors[s]}30` : isPast ? `${colors[s]}15` : "#222324", color: isCurrent ? colors[s] : isPast ? "#8A8B8C" : "#555", border: isCurrent ? `1px solid ${colors[s]}` : "1px solid transparent", fontWeight: isCurrent ? 700 : 400 }}>
+                                    {STATUS_LABELS[s]?.label}
+                                  </span>
+                                  {i < arr.length - 1 && <span style={{ color: isPast ? "#4ADE80" : "#333" }}>→</span>}
+                                </div>
+                              );
+                            })
+                          ) : (
+                            // Normal order status flow
+                            ["pending", "picking", "ready", "delivered"].map((s, i, arr) => {
+                              const isCurrent = order.status === s;
+                              const isPast = arr.indexOf(order.status) > i;
+                              const colors: Record<string, string> = { pending: "#F59E0B", picking: "#6366F1", ready: "#4ADE80", delivered: "#4ADE80" };
+                              return (
+                                <div key={s} className="flex items-center gap-2">
+                                  <span className="text-xs font-body px-3 py-1 rounded-full" style={{ backgroundColor: isCurrent ? `${colors[s]}30` : isPast ? `${colors[s]}15` : "#222324", color: isCurrent ? colors[s] : isPast ? "#8A8B8C" : "#555", border: isCurrent ? `1px solid ${colors[s]}` : "1px solid transparent", fontWeight: isCurrent ? 700 : 400 }}>
+                                    {STATUS_LABELS[s]?.label}
+                                  </span>
+                                  {i < arr.length - 1 && <span style={{ color: isPast ? "#4ADE80" : "#333" }}>→</span>}
+                                </div>
+                              );
+                            })
+                          )}
+                        </div>
+
+                        <div className="flex items-center justify-between mb-4 flex-wrap gap-2">
                           <div>
-                            <h3 className="font-display font-semibold text-white mb-3">Order Details</h3>
-                            <div className="space-y-2 text-sm font-body">
-                              <div className="flex justify-between"><span className="text-[#8A8B8C]">Order Number:</span><span className="text-white">{order.orderNumber}</span></div>
-                              <div className="flex justify-between"><span className="text-[#8A8B8C]">Customer:</span><span className="text-white">{getCustomer(order)?.name || order.customerName || "N/A"}</span></div>
-                              <div className="flex justify-between"><span className="text-[#8A8B8C]">Price Tier:</span><span className="text-white">{(order.priceTier || "wholesale").toUpperCase()}</span></div>
-                              <div className="flex justify-between"><span className="text-[#8A8B8C]">Delivery Date:</span><span className="text-white">{formatDate(new Date(order.deliveryDate))}</span></div>
-                              <div className="flex justify-between"><span className="text-[#8A8B8C]">Payment Terms:</span><span className="text-white">{order.paymentTerms === "cod" ? "Cash on Delivery" : order.paymentTerms === "7_days" ? "7 Days" : order.paymentTerms === "14_days" ? "14 Days" : order.paymentTerms === "30_days" ? "30 Days" : order.paymentTerms || "N/A"}</span></div>
-                              <div className="flex justify-between"><span className="text-[#8A8B8C]">Delivery Address:</span><span className="text-white text-right max-w-[60%]">{order.deliveryAddress || getCustomer(order)?.physicalAddress || "N/A"}</span></div>
-                              <div className="flex justify-between"><span className="text-[#8A8B8C]">Sales Rep:</span><span className="text-white">{getCustomer(order)?.salesRepName || order.salesRepName || "N/A"}</span></div>
-                              <div className="flex justify-between"><span className="text-[#8A8B8C]">Created:</span><span className="text-white">{formatDateTime(new Date(order.createdAt))}</span></div>
-                              <div className="flex justify-between"><span className="text-[#8A8B8C]">Status:</span><span style={{ color: STATUS_LABELS[order.status]?.color }}>{STATUS_LABELS[order.status]?.label || order.status}</span></div>
-                              {order.orderType === "quote" && order.status === "converted" && order.convertedOrderNumber && (
-                                <div className="flex justify-between"><span className="text-[#8A8B8C]">Converted To:</span><span className="text-[#4ADE80]">{order.convertedOrderNumber}</span></div>
-                              )}
-                              {order.deliveredAt && (
-                                <div className="flex justify-between"><span className="text-[#8A8B8C]">Delivered:</span><span className="text-[#4ADE80]">{formatDateTime(new Date(order.deliveredAt))}</span></div>
-                              )}
-                              {order.cancelledAt && (
-                                <div className="flex justify-between"><span className="text-[#8A8B8C]">Cancelled:</span><span className="text-[#EF4444]">{formatDateTime(new Date(order.cancelledAt))}</span></div>
-                              )}
-                              {order.cancelReason && (
-                                <div className="flex justify-between"><span className="text-[#8A8B8C]">Cancel Reason:</span><span className="text-[#EF4444]">{order.cancelReason}</span></div>
-                              )}
-                              {order.approvals && order.approvals.length > 0 && (
-                                <div className="mt-3 p-2 bg-[#131415] rounded-lg">
-                                  <div className="text-[#8A8B8C] text-xs mb-1">Approval History:</div>
-                                  {order.approvals.map((a: any, i: number) => (
-                                    <div key={i} className="text-xs text-[#E8E8E9]">
-                                      {formatDateTime(new Date(a.timestamp))} — {a.approvedBy} ({a.reason})
-                                    </div>
-                                  ))}
-                                </div>
-                              )}
-                            </div>
-                            <div className="mt-4 p-3 rounded-lg" style={{ backgroundColor: "#131415", border: "1px solid #2A2B2C" }}>
-                              <div className="text-xs text-[#8A8B8C] mb-2">Items:</div>
-                              <div className="overflow-x-auto">
-                                <table className="w-full">
-                                  <thead><tr style={{ borderBottom: "1px solid #222324" }}><th className="text-left p-2 label-text">Product</th><th className="text-right p-2 label-text">Qty</th><th className="text-right p-2 label-text">SOH</th><th className="text-right p-2 label-text">Unit Price</th><th className="text-right p-2 label-text">Line Total</th></tr></thead>
-                                  <tbody>
-                                    {order.items?.map((item: any) => {
-                                      const sohStock = (stockItems || []).find((s: any) => Number(s.id) === Number(item.stockItemId));
-                                      const sohQty = sohStock ? Number(sohStock.quantity || 0) : null;
-                                      const sohShort = sohQty !== null && sohQty < Number(item.quantity);
-                                      return (
-                                      <tr key={item.id || item.stockItemId} style={{ borderBottom: "1px solid #18191A" }}>
-                                        <td className="p-2 text-sm text-[#E8E8E9]">{item.productName}{item.unitLabel ? <span className="text-[#8A8B8C] text-xs ml-1">({item.unitLabel})</span> : ""}</td>
-                                        <td className="p-2 text-right text-sm text-white">{item.quantity}</td>
-                                        <td className="p-2 text-right text-sm" style={{ color: sohShort ? "#EF4444" : "#8A8B8C" }} title={sohShort ? "Stock on hand is below ordered quantity" : "Stock on hand"}>{sohQty === null ? "—" : `${sohQty} ${item.unitLabel || ""}`.trim()}</td>
-                                        <td className="p-2 text-right text-sm text-[#8A8B8C]">R {safeNum(item.unitPrice).toFixed(2)}</td>
-                                        <td className="p-2 text-right text-sm text-white font-display">R {safeNum(item.lineTotal).toFixed(2)}</td>
-                                      </tr>
-                                      );
-                                    })}
-                                  </tbody>
-                                </table>
-                              </div>
-                              <div className="mt-2 space-y-1 text-sm font-body">
-                                <div className="flex justify-between text-[#8A8B8C]"><span>Subtotal:</span><span>R {safeNum(order.subtotal).toFixed(2)}</span></div>
-                                <div className="flex justify-between text-[#8A8B8C]"><span>VAT (15%):</span><span>R {safeNum(order.vatAmount).toFixed(2)}</span></div>
-                                <div className="flex justify-between text-white font-display font-semibold pt-2 border-t border-[#2A2B2C]"><span>Total:</span><span>R {safeNum(order.total).toFixed(2)}</span></div>
-                              </div>
-                            </div>
-                            {order.notes && (
-                              <div className="mt-3 p-3 rounded-lg" style={{ backgroundColor: "rgba(212, 168, 67, 0.05)", border: "1px solid rgba(212, 168, 67, 0.2)" }}>
-                                <div className="text-xs text-[#D4A843] mb-1">Notes:</div>
-                                <div className="text-sm text-[#E8E8E9] font-body italic">{order.notes}</div>
-                              </div>
-                            )}
-                            {/* Delivery proof */}
-                            {(order as any).deliverySignature && (
-                              <div className="mt-3 p-3 rounded-lg" style={{ backgroundColor: "#131415", border: "1px solid #2A2B2C" }}>
-                                <div className="text-xs text-[#8A8B8C] mb-2">Customer Signature:</div>
-                                <img src={(order as any).deliverySignature} alt="Signature" className="max-h-24 bg-white rounded p-1" />
-                              </div>
-                            )}
-                            {(order as any).deliveryPhotos && (order as any).deliveryPhotos.length > 0 && (
-                              <div className="mt-3 p-3 rounded-lg" style={{ backgroundColor: "#131415", border: "1px solid #2A2B2C" }}>
-                                <div className="text-xs text-[#8A8B8C] mb-2">Delivery Photos ({(order as any).deliveryPhotos.length}):</div>
-                                <div className="flex flex-wrap gap-2">
-                                  {(order as any).deliveryPhotos.map((p: string, i: number) => (
-                                    <img key={i} src={p} alt={`Delivery ${i + 1}`} className="w-20 h-20 object-cover rounded" />
-                                  ))}
-                                </div>
-                              </div>
-                            )}
+                            <h3 className="font-display font-semibold text-white">{order.orderType === "quote" ? "Quote Details" : "Order Details"}</h3>
+                            <span className="text-xs text-[#8A8B8C]">
+                              {order.orderType === "sample" ? "Sample Order — No Charge" :
+                               order.orderType === "quote" ? `Quote — ${order.status === "converted" ? `Converted to ${order.convertedOrderNumber}` : "Waiting for customer acceptance"}` :
+                               `Price Tier: ${(order.priceTier || "wholesale").toUpperCase()}`}
+                            </span>
                           </div>
-                          <div>
-                            <h3 className="font-display font-semibold text-white mb-3">Actions</h3>
-                            <div className="space-y-2">
-                              <button onClick={() => printOrder(order)} className="w-full btn-secondary text-sm"><Printer className="w-4 h-4" /> Print Order</button>
-                              <button onClick={() => printPickingSlip(order)} className="w-full btn-secondary text-sm"><Printer className="w-4 h-4" /> Print Picking Slip</button>
-                              <button
-                                onClick={() => {
-                                  const hasInvoice = (invoices || []).some(
-                                    (inv: any) =>
-                                      inv.orderId == order.id &&
-                                      (inv.invoiceNumber?.startsWith("SGF") ||
-                                        inv.invoiceNumber?.startsWith("RC"))
-                                  );
-                                  if (hasInvoice) {
-                                    if (confirm("This order already has an invoice. Do you want to regenerate it? This will create a new invoice number.")) {
-                                      import("@/lib/dataService").then(async ({ generateInvoiceForOrder }) => {
-                                        reloadForInvoice();
-                                        const invNum = generateInvoiceForOrder(order.id);
-                                        if (invNum) {
-                                          alert(`New invoice generated: ${invNum}`);
-                                          utils.invoice.list.invalidate();
-                                        } else {
-                                          alert("Could not generate invoice. Please try again.");
-                                        }
-                                      });
-                                    }
-                                  } else {
-                                    import("@/lib/dataService").then(async ({ generateInvoiceForOrder }) => {
-                                      reloadForInvoice();
-                                      const invNum = generateInvoiceForOrder(order.id);
-                                      if (invNum) {
-                                        alert(`Invoice generated: ${invNum}`);
-                                        utils.invoice.list.invalidate();
-                                      } else {
-                                        alert("Could not generate invoice. Please try again.");
-                                      }
-                                    });
-                                  }
-                                }}
-                                className="w-full btn-secondary text-sm"
-                              >
-                                <FileText className="w-4 h-4" /> Regenerate Invoice
-                              </button>
-                              {order.orderType === "quote" && order.status === "pending" && (
-                                <button onClick={() => convertQuote(order)} className="w-full btn-primary text-sm"><CheckCircle className="w-4 h-4" /> Convert to Order</button>
-                              )}
-                              {order.status === "pending" && order.orderType !== "quote" && (
-                                <>
-                                  <button onClick={() => updateStatus.mutate({ id: order.id, status: "picking" })} className="w-full btn-primary text-sm"><Clock className="w-4 h-4" /> Mark Approved — Send to Picking</button>
-                                  {orderNeedsApproval(order) && (
-                                    <button
-                                      onClick={() => {
-                                        if (confirm(`Approve below-corporate pricing for ${order.orderNumber}?`)) {
-                                          addApprovalRecord(order, "below_corporate");
-                                          updateStatus.mutate({ id: order.id, status: "picking" });
-                                        }
-                                      }}
-                                      className="w-full text-sm font-body font-medium"
-                                      style={{ backgroundColor: "rgba(245, 158, 11, 0.1)", color: "#F59E0B", border: "1px solid rgba(245, 158, 11, 0.3)", padding: "10px 16px", borderRadius: 8 }}
-                                    >
-                                      <AlertTriangle className="w-4 h-4 inline mr-1" /> Approve Below-Corporate &amp; Send
-                                    </button>
-                                  )}
-                                </>
-                              )}
-                              {order.status === "ready" && (
-                                <button onClick={() => updateStatus.mutate({ id: order.id, status: "delivered" })} className="w-full btn-primary text-sm" style={{ backgroundColor: "#4ADE80", color: "#0A0A0B" }}><CheckCircle className="w-4 h-4" /> Mark Delivered</button>
-                              )}
-                              {order.status === "pending" && (
-                                <button
-                                  onClick={() => {
-                                    const reason = prompt("Reason for cancellation?");
-                                    if (reason) {
-                                      updateStatus.mutate({ id: order.id, status: "cancelled", reason });
-                                    }
-                                  }}
-                                  className="w-full text-sm font-body font-medium"
-                                  style={{ backgroundColor: "rgba(239, 68, 68, 0.1)", color: "#EF4444", border: "1px solid rgba(239, 68, 68, 0.3)", padding: "10px 16px", borderRadius: 8 }}
-                                >
-                                  Cancel Order
-                                </button>
-                              )}
-                              {(order.status === "pending" || order.status === "cancelled") && (
-                                <button onClick={() => duplicateOrder(order)} className="w-full btn-secondary text-sm"><Copy className="w-4 h-4" /> Duplicate Order</button>
-                              )}
-                            </div>
+                          <div className="flex gap-2 flex-wrap">
+                            {canEditOrder(order) && (
+                              <button onClick={() => startEditOrder(order)} className="btn-secondary text-xs" style={{ borderColor: "rgba(212,168,67,0.3)" }}><Pencil className="w-3 h-3" /> Edit {order.orderType === "quote" ? "Quote" : "Order"}</button>
+                            )}
+                            {order.orderType === "quote" && (
+                              <>
+                                <button onClick={() => printQuote(order)} className="btn-secondary text-xs" style={{ borderColor: "rgba(212,168,67,0.3)", color: "#D4A843" }}><Printer className="w-3 h-3" /> Print Quote</button>
+                                <button onClick={() => sendQuoteEmail(order)} className="btn-secondary text-xs" style={{ borderColor: "rgba(99,102,241,0.3)", color: "#6366F1" }}><Mail className="w-3 h-3" /> Email Quote</button>
+                              </>
+                            )}
+                            {order.orderType !== "quote" && (
+                              <button onClick={() => printPickingSlip(order)} className="btn-secondary text-xs"><Printer className="w-3 h-3" /> Print Picking Slip</button>
+                            )}
+                            {isAdmin && order.orderType !== "quote" && (
+                              <GenerateInvoiceButton
+                                orderId={order.id}
+                              />
+                            )}
                           </div>
                         </div>
-                      </td>
-                    </tr>
+
+                        {/* Status flow buttons */}
+                        <div className="flex gap-2 flex-wrap mb-4">
+                          {canProgressOrder(order) && order.status === "pending" && <button onClick={() => updateStatus.mutate({ id: order.id, status: "picking" })} className="btn-primary text-xs"><Package className="w-3 h-3" /> Mark Picking</button>}
+                          {canProgressOrder(order) && order.status === "picking" && <button onClick={() => updateStatus.mutate({ id: order.id, status: "ready" })} className="btn-primary text-xs"><CheckCircle className="w-3 h-3" /> Mark Ready</button>}
+                          {canProgressOrder(order) && order.status === "ready" && <button onClick={() => updateStatus.mutate({ id: order.id, status: "delivered" })} className="btn-primary text-xs"><Truck className="w-3 h-3" /> Mark Delivered</button>}
+                          {/* Quote actions in expanded view */}
+                          {order.orderType === "quote" && order.status !== "converted" && order.status !== "rejected" && (
+                            <>
+                              <button onClick={() => printQuote(order)} className="btn-secondary text-xs" style={{ borderColor: "rgba(212,168,67,0.3)", color: "#D4A843" }}><Printer className="w-3 h-3" /> Print Quote</button>
+                              <button onClick={() => sendQuoteEmail(order)} className="btn-secondary text-xs" style={{ borderColor: "rgba(99,102,241,0.3)", color: "#6366F1" }}><Mail className="w-3 h-3" /> Email Quote</button>
+                              {order.status === "draft" && (
+                                <button onClick={() => { if (confirm("Mark this quote as sent to customer?")) updateStatus.mutate({ id: order.id, status: "sent" }); }} className="btn-secondary text-xs" style={{ borderColor: "rgba(99,102,241,0.3)", color: "#6366F1" }}><FileText className="w-3 h-3" /> Mark as Sent</button>
+                              )}
+                              {order.status === "sent" && (
+                                <button onClick={() => { if (confirm("Mark this quote as accepted by customer?")) updateStatus.mutate({ id: order.id, status: "accepted" }); }} className="btn-secondary text-xs" style={{ borderColor: "rgba(34,197,94,0.3)", color: "#22C55E" }}><CheckCircle className="w-3 h-3" /> Mark as Accepted</button>
+                              )}
+                              {(order.status === "sent" || order.status === "accepted") && (
+                                <button onClick={() => { if (confirm(`Convert this ${order.status === "sent" ? "sent" : "accepted"} quote to an order?`)) convertQuoteToOrder.mutate({ quoteId: order.id }); }} className="btn-primary text-xs" style={{ backgroundColor: "#6366F1" }}><ShoppingBag className="w-3 h-3" /> Convert to Order</button>
+                              )}
+                              {canCancelOrder(order) && (
+                                <button onClick={() => { if (confirm("Reject this quote?")) updateStatus.mutate({ id: order.id, status: "rejected" }); }} className="btn-secondary text-xs hover:text-[#EF4444]"><Ban className="w-3 h-3" /> Reject</button>
+                              )}
+                            </>
+                          )}
+                          {canCancelOrder(order) && order.orderType !== "quote" && <button onClick={() => { if (confirm("Cancel this order? Stock will be restored.")) updateStatus.mutate({ id: order.id, status: "cancelled" }); }} className="btn-secondary text-xs hover:text-[#EF4444]"><Ban className="w-3 h-3" /> Cancel</button>}
+                          {isAdmin && order.status === "cancelled" && <button onClick={() => updateStatus.mutate({ id: order.id, status: "pending" })} className="btn-primary text-xs"><RotateCcw className="w-3 h-3" /> Re-activate</button>}
+                        </div>
+                        <table className="w-full mb-4">
+                          <thead><tr style={{ borderBottom: "1px solid #222324" }}><th className="text-left p-2 label-text">Product</th><th className="text-right p-2 label-text">Qty</th><th className="text-right p-2 label-text">SOH</th><th className="text-right p-2 label-text">Unit Price</th><th className="text-right p-2 label-text">Line Total</th></tr></thead>
+                          <tbody>
+                            {order.items?.map((item: any) => {
+                              const sohStock = (stockItems || []).find((s: any) => Number(s.id) === Number(item.stockItemId));
+                              const sohQty = sohStock ? Number(sohStock.quantity || 0) : null;
+                              const sohShort = sohQty !== null && sohQty < Number(item.quantity);
+                              return (
+                              <tr key={item.id || item.stockItemId} style={{ borderBottom: "1px solid #18191A" }}>
+                                <td className="p-2 text-sm text-[#E8E8E9]">{item.productName}{item.unitLabel ? <span className="text-[#8A8B8C] text-xs ml-1">({item.unitLabel})</span> : ""}</td>
+                                <td className="p-2 text-right text-sm text-white">{item.quantity}</td>
+                                <td className="p-2 text-right text-sm" style={{ color: sohShort ? "#EF4444" : "#8A8B8C" }} title={sohShort ? "Stock on hand is below ordered quantity" : "Stock on hand"}>{sohQty === null ? "—" : `${sohQty} ${item.unitLabel || ""}`.trim()}</td>
+                                <td className="p-2 text-right text-sm text-[#8A8B8C]">R {safeNum(item.unitPrice).toFixed(2)}</td>
+                                <td className="p-2 text-right text-sm text-white font-display">R {safeNum(item.lineTotal).toFixed(2)}</td>
+                              </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                        <div className="flex justify-end gap-6 text-sm">
+                          {order.orderType === "sample"
+                            ? <div className="font-display font-semibold text-[#D4A843] text-lg"><FlaskConical className="w-5 h-5 inline mr-2" />SAMPLE ORDER — No Charge</div>
+                            : order.orderType === "quote"
+                            ? <><div className="text-[#8A8B8C]">Subtotal: <span className="text-white">R {safeNum(order.subtotal).toFixed(2)}</span></div><div className="text-[#8A8B8C]">VAT (15%): <span className="text-white">R {safeNum(order.vatAmount).toFixed(2)}</span></div><div className="font-display font-semibold text-[#6366F1]">Quote Total: R {safeNum(order.total).toFixed(2)}</div></>
+                            : <><div className="text-[#8A8B8C]">Subtotal: <span className="text-white">R {safeNum(order.subtotal).toFixed(2)}</span></div><div className="text-[#8A8B8C]">VAT (15%): <span className="text-white">R {safeNum(order.vatAmount).toFixed(2)}</span></div><div className="font-display font-semibold text-[#D4A843]">Total: R {safeNum(order.total).toFixed(2)}</div></>
+                          }
+                        </div>
+                        {order.deliveryAddress && <div className="mt-4 p-3 rounded-lg" style={{ backgroundColor: "#18191A" }}><div className="label-text mb-1">Delivery Address</div><div className="text-sm text-[#E8E8E9]">{order.deliveryAddress}</div></div>}
+                        {(order as any).deliveryDate && <div className="mt-2 p-3 rounded-lg" style={{ backgroundColor: "#18191A" }}><div className="label-text mb-1">Delivery Date</div><div className="text-sm text-[#E8E8E9]">{new Date((order as any).deliveryDate + "T00:00:00").toLocaleDateString("en-ZA")}</div></div>}
+                        {order.notes && <div className="mt-2 p-3 rounded-lg" style={{ backgroundColor: "#18191A" }}><div className="label-text mb-1">Notes</div><div className="text-sm text-[#E8E8E9]">{order.notes}</div></div>}
+                      </div>
+                    </td></tr>
                   )}
                 </>
               ))}
@@ -1115,279 +1684,498 @@ export default function OrdersPage() {
         </div>
       </div>
 
+      {/* Product Picker Modal */}
+      <ProductPickerModal
+        isOpen={productPickerOpen}
+        onClose={() => setProductPickerOpen(false)}
+        onSelect={(id) => handleUpdateItem(productPickerIndex, "stockItemId", id)}
+        stockItems={stockItems || []}
+        availableStock={availableStock}
+        selectedId={formData.items[productPickerIndex]?.stockItemId || 0}
+      />
+
+      {/* New / Edit Order Dialog */}
       {showForm && (
-        <div className="fixed inset-0 bg-black/80 flex items-center justify-center z-50 p-4" onClick={() => { setShowForm(false); setEditingOrder(null); }}>
-          <div className="card-surface max-w-4xl w-full max-h-[90vh] overflow-y-auto" onClick={(e) => e.stopPropagation()}>
-            <div className="p-6">
-              <div className="flex items-center justify-between mb-6">
-                <h2 className="font-display font-semibold text-white text-lg">
-                  {editingOrder ? "Edit Order" : viewFilter === "quotes" || formData.orderType === "quote" ? "New Quote" : formData.orderType === "sample" ? "New Sample Order" : "New Order"}
-                </h2>
-                <button onClick={() => { setShowForm(false); setEditingOrder(null); }} className="text-[#8A8B8C] hover:text-white cursor-pointer">
-                  <X className="w-5 h-5" />
-                </button>
+        <div className="fixed inset-0 z-50 flex items-center justify-center" style={{ backgroundColor: "rgba(0,0,0,0.7)" }}>
+          <div className="card-surface p-4 sm:p-8 w-full mx-2 sm:mx-4 max-h-[90vh] overflow-y-auto" style={{ maxWidth: 720, borderRadius: 16 }}>
+            <div className="flex items-center justify-between mb-6">
+              <h2 className="font-display font-semibold text-white text-xl">
+                {editingOrder
+                  ? `Edit ${editingOrder.orderType === "quote" ? "Quote" : "Order"} ${editingOrder.orderNumber}`
+                  : formData.orderType === "quote"
+                  ? "New Quote"
+                  : "New Order"}
+              </h2>
+              <button onClick={() => { setShowForm(false); setEditingOrder(null); sampleOverrideRef.current = false; setAdminOverride(false); setAdminPin(""); }} className="cursor-pointer"><X className="w-5 h-5 text-[#8A8B8C]" /></button>
+            </div>
+            {editingOrder && (
+              <div className="mb-4 p-3 rounded-lg text-sm" style={{ backgroundColor: "rgba(212, 168, 67, 0.08)", border: "1px solid rgba(212, 168, 67, 0.2)", color: "#D4A843" }}>
+                <Info className="w-4 h-4 inline mr-2" />
+                {isAdmin
+                  ? "Admin: Editing will restore old stock and re-deduct new quantities."
+                  : "Editing will restore old stock and re-deduct new quantities."
+                }
+              </div>
+            )}
+            {(() => {
+              const showBanner = editingOrder?.orderType === "sample";
+              if (!showBanner) return null;
+              return sampleOverrideRef.current ? (
+                <div className="mb-4 p-3 rounded-lg text-sm flex items-center gap-2" style={{ backgroundColor: "rgba(212, 168, 67, 0.12)", border: "1px solid rgba(212, 168, 67, 0.3)", color: "#D4A843" }}>
+                  <Shield className="w-4 h-4" />
+                  <span className="font-semibold">Super Admin Override Active</span>
+                  <span className="text-xs opacity-80">— You can change sample quantities above 1</span>
+                </div>
+              ) : (
+                <div className="mb-4 p-3 rounded-lg text-sm flex items-center gap-2" style={{ backgroundColor: "rgba(239, 68, 68, 0.08)", border: "1px solid rgba(239, 68, 68, 0.2)", color: "#EF4444" }}>
+                  <AlertTriangle className="w-4 h-4" />
+                  <span className="font-semibold">Sample Order Locked</span>
+                  <span className="text-xs opacity-80">— Only Super Admin can change quantities. Contact Collin, Ronald or David.</span>
+                </div>
+              );
+            })()}
+            <form onSubmit={handleSubmit} className="space-y-4">
+              <div className="grid grid-cols-2 gap-4">
+                <div style={{ position: "relative", zIndex: 20 }}>
+                  <label className="label-text block mb-1.5">Customer *</label>
+                  <>
+                    <input
+                      ref={customerInputRef}
+                      type="text"
+                      value={customerSearch}
+                      onChange={(e) => { setCustomerSearch(e.target.value); setShowCustomerDropdown(true); }}
+                      onFocus={handleOpenCustomerDropdown}
+                      placeholder="Type to search customers..."
+                      className="input-field w-full"
+                      required
+                      autoComplete="off"
+                      disabled={editingOrder && !isAdmin}
+                      style={editingOrder && !isAdmin ? { opacity: 0.7, cursor: "not-allowed" } : {}}
+                    />
+                    {editingOrder && !isAdmin && (
+                      <p className="text-xs mt-1" style={{ color: "#8A8B8C" }}>Admin can change customer</p>
+                    )}
+                    {showCustomerDropdown && (
+                      <div style={{ position: "absolute", top: "100%", left: 0, right: 0, maxHeight: 200, overflowY: "auto", backgroundColor: "#18191A", border: "1px solid #2A2B2C", borderRadius: 8, zIndex: 30, marginTop: 4 }}>
+                        {filteredCustomers.length === 0 && (
+                          <div style={{ padding: 12, color: "#8A8B8C", fontSize: 12 }}>No customers found</div>
+                        )}
+                        {filteredCustomers.map((c, idx) => (
+                          <div
+                            key={`cust-${c.id}-${idx}`}
+                            onClick={() => { if (!editingOrder || isAdmin) handleCustomerSelect(c.id); }}
+                            style={{ padding: "10px 12px", cursor: (!editingOrder || isAdmin) ? "pointer" : "not-allowed", borderBottom: "1px solid #222324", color: String(formData.customerId) === String(c.id) ? "#D4A843" : "#E8E8E9", fontSize: 13 }}
+                            className="hover:bg-[#222324]"
+                          >
+                            <div className="flex items-center justify-between">
+                              <span className="font-body font-medium">{c.name}</span>
+                              <span className="font-mono-data text-xs" style={{ color: "#8A8B8C" }}>{c.customerCode}</span>
+                            </div>
+                            <div className="flex items-center gap-2 mt-0.5">
+                              <span className="text-xs" style={{ color: "#4ADE80" }}>{c.priceTier}</span>
+                              <span className="text-xs" style={{ color: "#8A8B8C" }}>{c.city}</span>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                  {customerOpenOrders.length > 0 && (
+                    <div style={{
+                      marginTop: 8,
+                      padding: "10px 12px",
+                      backgroundColor: "rgba(212, 168, 67, 0.08)",
+                      border: "1px solid rgba(212, 168, 67, 0.35)",
+                      borderRadius: 6,
+                      fontSize: 12,
+                      color: "#D4A843",
+                    }}>
+                      <div style={{ fontWeight: 600, marginBottom: 4 }}>
+                        ⚠️ {customerOpenOrders.length} open order{customerOpenOrders.length > 1 ? "s" : ""} for this customer
+                      </div>
+                      {customerOpenOrders.map((o: any) => (
+                        <div key={o.id} style={{ color: "#B8A050", marginBottom: 2 }}>
+                          {o.orderNumber || o.id} — {o.status?.toUpperCase()} — {o.items?.length || 0} items — R{Number(o.total || 0).toFixed(2)} — {o.createdAt ? new Date(o.createdAt).toLocaleDateString("en-ZA") : ""}
+                        </div>
+                      ))}
+                      <div style={{ color: "#8A8B8C", marginTop: 4, fontSize: 11 }}>
+                        {isSuperAdmin
+                          ? "Super Admin: tick Admin Override to place another order."
+                          : "Edit the existing order or ask Super Admin to override."}
+                      </div>
+                    </div>
+                  )}
+                </div>
+                <div>
+                  <label className="label-text block mb-1.5">Payment Terms</label>
+                  <select
+                    value={formData.paymentTerms}
+                    disabled={!isSuperAdmin}
+                    title={!isSuperAdmin ? "Only Super Admin can change payment terms" : undefined}
+                    onChange={(e) => {
+                      if (!isSuperAdmin) return;
+                      setFormData({ ...formData, paymentTerms: e.target.value as any });
+                    }}
+                    className="input-field"
+                    style={!isSuperAdmin ? { color: "#8A8B8C", backgroundColor: "#111", opacity: 0.6, cursor: "not-allowed" } : {}}
+                  >
+                    <option value="cod">COD</option><option value="7_days">7 Days</option><option value="14_days">14 Days</option><option value="30_days">30 Days</option>
+                  </select>
+                  {!isSuperAdmin && (
+                    <div style={{ fontSize: 11, color: "#8A8B8C", marginTop: 4 }}>Only Super Admin can change payment terms</div>
+                  )}
+                </div>
               </div>
 
-              <form onSubmit={(e) => handleSubmit(e)} className="space-y-6">
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  <div>
-                    <label className="label-text block mb-2">Customer *</label>
-                    <select
-                      value={formData.customerId}
-                      onChange={(e) => setFormData({ ...formData, customerId: e.target.value })}
-                      className="w-full bg-[#18191A] border border-[#2A2B2C] rounded-lg px-4 py-2.5 text-sm text-white focus:outline-none focus:border-[#D4A843]"
-                      required
-                    >
-                      <option value="">Select Customer</option>
-                      {(customers || []).map((customer: any) => (
-                        <option key={customer.id} value={customer.id}>
-                          {customer.name} ({customer.customerCode})
-                        </option>
-                      ))}
-                    </select>
+              {/* Order Type */}
+              <div>
+                <label className="label-text block mb-2">Order Type *</label>
+                {/* When editing a quote, lock the order type — must use Convert to Order button */}
+                {editingOrder?.orderType === "quote" ? (
+                  <div className="p-3 rounded-xl text-center" style={{ backgroundColor: "rgba(99, 102, 241, 0.08)", border: "2px solid #6366F1" }}>
+                    <FileText className="w-5 h-5 mx-auto mb-1" style={{ color: "#6366F1" }} />
+                    <div className="text-sm font-display font-semibold" style={{ color: "#6366F1" }}>Quote</div>
+                    <div className="text-xs text-[#8A8B8C] mt-1">Send to customer</div>
+                    <div className="text-xs text-[#F59E0B] mt-2">Use the "Convert to Order" button to change this quote to an order</div>
                   </div>
-                  <div>
-                    <label className="label-text block mb-2">Delivery Date *</label>
-                    <input
-                      type="date"
-                      value={formData.deliveryDate}
-                      onChange={(e) => setFormData({ ...formData, deliveryDate: e.target.value })}
-                      className="w-full bg-[#18191A] border border-[#2A2B2C] rounded-lg px-4 py-2.5 text-sm text-white focus:outline-none focus:border-[#D4A843]"
-                      required
-                    />
-                  </div>
-                </div>
-
-                {formData.customerId && customerOpenOrders.length > 0 && (
-                  <div className="p-3 rounded-lg text-xs" style={{ backgroundColor: "rgba(245, 158, 11, 0.08)", border: "1px solid rgba(245, 158, 11, 0.3)", color: "#F59E0B" }}>
-                    <AlertTriangle className="w-3 h-3 inline mr-1" />
-                    This customer has {customerOpenOrders.length} open order(s):
-                    {customerOpenOrders.map((o: any) => (
-                      <span key={o.id} className="ml-2 font-mono-data">{o.orderNumber}</span>
-                    ))}
-                  </div>
-                )}
-
-                <div>
-                  <label className="label-text block mb-2">Delivery Address</label>
-                  <textarea
-                    value={formData.deliveryAddress}
-                    onChange={(e) => setFormData({ ...formData, deliveryAddress: e.target.value })}
-                    className="w-full bg-[#18191A] border border-[#2A2B2C] rounded-lg px-4 py-2.5 text-sm text-white focus:outline-none focus:border-[#D4A843]"
-                    rows={2}
-                    placeholder="Leave empty to use customer's physical address"
-                  />
-                </div>
-
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                  <div>
-                    <label className="label-text block mb-2">Payment Terms</label>
-                    <select
-                      value={formData.paymentTerms}
-                      onChange={(e) => setFormData({ ...formData, paymentTerms: e.target.value })}
-                      className="w-full bg-[#18191A] border border-[#2A2B2C] rounded-lg px-4 py-2.5 text-sm text-white focus:outline-none focus:border-[#D4A843]"
-                    >
-                      <option value="cod">Cash on Delivery</option>
-                      <option value="7_days">7 Days</option>
-                      <option value="14_days">14 Days</option>
-                      <option value="30_days">30 Days</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label className="label-text block mb-2">Price Tier</label>
-                    <select
-                      value={formData.priceTier}
-                      onChange={(e) => setFormData({ ...formData, priceTier: e.target.value })}
-                      className="w-full bg-[#18191A] border border-[#2A2B2C] rounded-lg px-4 py-2.5 text-sm text-white focus:outline-none focus:border-[#D4A843]"
-                    >
-                      {PRICE_TIERS.map((tier) => (
-                        <option key={tier.key} value={tier.key}>
-                          {tier.label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div>
-                    <label className="label-text block mb-2">Order Type</label>
-                    <select
-                      value={formData.orderType}
-                      onChange={(e) => setFormData({ ...formData, orderType: e.target.value })}
-                      className="w-full bg-[#18191A] border border-[#2A2B2C] rounded-lg px-4 py-2.5 text-sm text-white focus:outline-none focus:border-[#D4A843]"
-                    >
-                      <option value="order">Order</option>
-                      <option value="sample">Sample</option>
-                      {viewFilter === "quotes" && <option value="quote">Quote</option>}
-                    </select>
-                  </div>
-                </div>
-
-                <div>
-                  <label className="label-text block mb-2">Items</label>
-                  <div className="space-y-3">
-                    {formData.items.map((item, index) => {
-                      const stockItem = stockItems?.find((s: any) => s.id === item.stockItemId);
-                      const customer = customers?.find((c: any) => c.id === formData.customerId);
-                      const effectiveTier = customer
-                        ? getEffectiveTier(formData.priceTier, customer.priceTier || "wholesale")
-                        : formData.priceTier;
-                      const availSOH = stockItem
-                        ? stockItem.quantity * (stockItem.unitSize || 1)
-                        : 0;
-                      return (
-                        <div key={index} className="flex gap-3 items-end p-3 bg-[#131415] rounded-lg border border-[#2A2B2C]">
-                          <div className="flex-1">
-                            <label className="label-text block mb-1">Product</label>
-                            <select
-                              value={item.stockItemId}
-                              onChange={(e) => {
-                                const newItems = [...formData.items];
-                                newItems[index].stockItemId = e.target.value;
-                                const si = stockItems?.find((s: any) => s.id === e.target.value);
-                                if (si) {
-                                  newItems[index].unitPrice = (si.tiers as any)?.[effectiveTier] || 0;
-                                }
-                                setFormData({ ...formData, items: newItems });
-                              }}
-                              className="w-full bg-[#18191A] border border-[#2A2B2C] rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-[#D4A843]"
-                            >
-                              <option value="">Select Product</option>
-                              {(stockItems || []).map((stock: any) => (
-                                <option key={stock.id} value={stock.id}>
-                                  {stock.name} ({stock.code}) — {stock.quantity} avail
-                                </option>
-                              ))}
-                            </select>
-                          </div>
-                          <div className="w-24">
-                            <label className="label-text block mb-1">Qty</label>
-                            <input
-                              type="number"
-                              min="1"
-                              value={item.quantity}
-                              onChange={(e) => {
-                                const newItems = [...formData.items];
-                                newItems[index].quantity = parseInt(e.target.value) || 0;
-                                setFormData({ ...formData, items: newItems });
-                              }}
-                              className="w-full bg-[#18191A] border border-[#2A2B2C] rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-[#D4A843]"
-                            />
-                          </div>
-                          <div className="w-32">
-                            <label className="label-text block mb-1">Unit Price</label>
-                            <input
-                              type="number"
-                              step="0.01"
-                              min="0"
-                              value={item.unitPrice}
-                              onChange={(e) => {
-                                const newItems = [...formData.items];
-                                newItems[index].unitPrice = parseFloat(e.target.value) || 0;
-                                setFormData({ ...formData, items: newItems });
-                              }}
-                              className="w-full bg-[#18191A] border border-[#2A2B2C] rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-[#D4A843]"
-                            />
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const newItems = formData.items.filter((_, i) => i !== index);
-                              setFormData({ ...formData, items: newItems });
-                            }}
-                            className="p-2 text-[#EF4444] hover:bg-[#222324] rounded-lg cursor-pointer"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        </div>
-                      );
-                    })}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setFormData({
-                          ...formData,
-                          items: [...formData.items, { stockItemId: "", quantity: 1, unitPrice: 0 }],
-                        });
-                      }}
-                      className="btn-secondary text-sm"
-                    >
-                      <Plus className="w-4 h-4" /> Add Item
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <button type="button" onClick={() => setFormData({ ...formData, orderType: "regular" })} className="p-3 rounded-xl text-center transition-all cursor-pointer" style={{ backgroundColor: formData.orderType === "regular" ? "rgba(74, 222, 128, 0.08)" : "#0A0A0B", border: formData.orderType === "regular" ? "2px solid #4ADE80" : "2px solid #222324" }}>
+                      <ShoppingBag className="w-5 h-5 mx-auto mb-1" style={{ color: formData.orderType === "regular" ? "#4ADE80" : "#8A8B8C" }} />
+                      <div className="text-sm font-display font-semibold" style={{ color: formData.orderType === "regular" ? "#4ADE80" : "#8A8B8C" }}>Regular</div>
+                      <div className="text-xs text-[#8A8B8C] mt-1">Customer charged</div>
+                    </button>
+                    <button type="button" onClick={() => setFormData({ ...formData, orderType: "sample", priceTier: "corporate" })} className="p-3 rounded-xl text-center transition-all cursor-pointer" style={{ backgroundColor: formData.orderType === "sample" ? "rgba(212, 168, 67, 0.08)" : "#0A0A0B", border: formData.orderType === "sample" ? "2px solid #D4A843" : "2px solid #222324" }}>
+                      <FlaskConical className="w-5 h-5 mx-auto mb-1" style={{ color: formData.orderType === "sample" ? "#D4A843" : "#8A8B8C" }} />
+                      <div className="text-sm font-display font-semibold" style={{ color: formData.orderType === "sample" ? "#D4A843" : "#8A8B8C" }}>Sample</div>
+                      <div className="text-xs text-[#8A8B8C] mt-1">No charge</div>
+                    </button>
+                    <button type="button" onClick={() => setFormData({ ...formData, orderType: "quote" })} className="p-3 rounded-xl text-center transition-all cursor-pointer" style={{ backgroundColor: formData.orderType === "quote" ? "rgba(99, 102, 241, 0.08)" : "#0A0A0B", border: formData.orderType === "quote" ? "2px solid #6366F1" : "2px solid #222324" }}>
+                      <FileText className="w-5 h-5 mx-auto mb-1" style={{ color: formData.orderType === "quote" ? "#6366F1" : "#8A8B8C" }} />
+                      <div className="text-sm font-display font-semibold" style={{ color: formData.orderType === "quote" ? "#6366F1" : "#8A8B8C" }}>Quote</div>
+                      <div className="text-xs text-[#8A8B8C] mt-1">Send to customer</div>
                     </button>
                   </div>
-                </div>
+                )}
+                {formData.orderType === "sample" && (
+                  <div className="mt-2 p-2 rounded-lg text-xs" style={{ backgroundColor: "rgba(212, 168, 67, 0.05)", color: "#D4A843" }}>
+                    1 unit per product max. Customer not charged. Follow-up in 4 days.
+                  </div>
+                )}
+                {/* Super Admin override for NEW sample orders */}
+                {formData.orderType === "sample" && isSuperAdmin && !editingOrder && (
+                  <label className="mt-2 flex items-center gap-2 cursor-pointer select-none p-2 rounded-lg" style={{ backgroundColor: "rgba(212, 168, 67, 0.08)", border: "1px solid rgba(212, 168, 67, 0.2)" }}>
+                    <input
+                      type="checkbox"
+                      checked={sampleOverrideRef.current}
+                      onChange={(e) => {
+                        sampleOverrideRef.current = e.target.checked;
+                        // force re-render so validation and banners update
+                        setFormData({ ...formData });
+                      }}
+                      className="w-4 h-4 rounded accent-[#D4A843]"
+                    />
+                    <span className="text-xs font-medium" style={{ color: "#D4A843" }}>
+                      Super Admin Override — allow duplicate samples &amp; quantities above 1
+                    </span>
+                  </label>
+                )}
+                {formData.orderType === "quote" && (
+                  <div className="mt-2 p-2 rounded-lg text-xs" style={{ backgroundColor: "rgba(99, 102, 241, 0.05)", color: "#6366F1" }}>
+                    Quotes don't deduct stock. Convert to an order when the customer accepts.
+                  </div>
+                )}
+              </div>
 
+              {/* Price Tier */}
+              {formData.orderType !== "sample" && (
                 <div>
-                  <label className="label-text block mb-2">Notes</label>
-                  <textarea
-                    value={formData.notes}
-                    onChange={(e) => setFormData({ ...formData, notes: e.target.value })}
-                    className="w-full bg-[#18191A] border border-[#2A2B2C] rounded-lg px-4 py-2.5 text-sm text-white focus:outline-none focus:border-[#D4A843]"
-                    rows={2}
-                  />
+                  <label className="label-text block mb-2">Pricing Tier *</label>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                    {PRICE_TIERS.map((tier) => (
+                      <button key={tier.key} type="button" onClick={() => setFormData({ ...formData, priceTier: tier.key as any })} className="p-3 rounded-xl text-center transition-all cursor-pointer" style={{ backgroundColor: formData.priceTier === tier.key ? `${tier.color}20` : "#0A0A0B", border: formData.priceTier === tier.key ? `2px solid ${tier.color}` : "2px solid #222324" }}>
+                        <DollarSign className="w-5 h-5 mx-auto mb-1" style={{ color: tier.color }} />
+                        <div className="text-sm font-display font-semibold" style={{ color: formData.priceTier === tier.key ? tier.color : "#8A8B8C" }}>{tier.label}</div>
+                      </button>
+                    ))}
+                  </div>
                 </div>
+              )}
 
-                {approvalInfo && (
-                  <div className="p-4 rounded-lg" style={{ backgroundColor: "rgba(239, 68, 68, 0.08)", border: "1px solid rgba(239, 68, 68, 0.3)" }}>
-                    <div className="flex items-start gap-2">
-                      <AlertTriangle className="w-5 h-5 text-[#EF4444] flex-shrink-0 mt-0.5" />
-                      <div>
-                        <div className="font-body font-semibold text-[#EF4444] text-sm">Below-Corporate Pricing Detected</div>
-                        <div className="text-[#8A8B8C] font-body text-xs mt-1">
-                          This order contains items priced below corporate pricing for a corporate-tier customer.
+              {formData.customerId > 0 && (customerSpecialPrices || []).length > 0 && (
+                <div className="p-3 rounded-lg flex items-center gap-2" style={{ backgroundColor: "rgba(212, 168, 67, 0.08)", border: "1px solid rgba(212, 168, 67, 0.15)" }}>
+                  <Tag className="w-4 h-4 text-[#D4A843]" />
+                  <span className="text-sm text-[#D4A843] font-body">{(customerSpecialPrices || []).length} special price(s) active</span>
+                </div>
+              )}
+
+              {/* Order Items */}
+              <div>
+                <label className="label-text block mb-2">Order Items</label>
+                <div className="space-y-3">
+                  {formData.items.map((item, index) => {
+                    const product = Number(item.stockItemId) > 0 ? (stockItems || []).find((s) => String(s.id) === String(item.stockItemId)) : null;
+                    const sellingUnits = product?.sellingUnits || [];
+                    const hasMultipleUnits = sellingUnits.length > 1;
+                    const selectedUnit = hasMultipleUnits ? sellingUnits.find((u: any) => u.unit === item.unit) : null;
+                    const conversion = item.conversion || 1;
+                    const effectivePrice = getEffectivePrice(item.stockItemId, item.unitPrice);
+                    const hasSpecial = Number(item.stockItemId) > 0 && !!(customerSpecialPrices || []).find((sp: any) => String(sp.stockItemId) === String(item.stockItemId));
+                    const isCustom = item.unitPrice && item.unitPrice > 0;
+                    const tierPrice = getTierPrice(item.stockItemId);
+                    const availSOH = availableStock[Number(item.stockItemId)] || 0;
+                    const availInUnit = Math.floor(availSOH / conversion);
+                    const inProgressOrders = productOrderStatuses[Number(item.stockItemId)] || [];
+
+                    return (
+                      <div key={index} className="p-3 rounded-lg" style={{ backgroundColor: "#0A0A0B", border: availSOH <= 0 && Number(item.stockItemId) > 0 ? "1px solid #EF4444" : "1px solid #222324" }}>
+                        <div className="flex gap-3 mb-2">
+                          {/* Mobile-friendly product picker */}
+                          <button
+                            type="button"
+                            onClick={() => { setProductPickerIndex(index); setProductPickerOpen(true); }}
+                            className="input-field flex-1 text-left flex items-center justify-between cursor-pointer"
+                            style={{ minHeight: 40 }}
+                          >
+                            <span className={item.stockItemId > 0 ? "text-[#E8E8E9]" : "text-[#8A8B8C]"}>
+                              {item.stockItemId > 0
+                                ? product?.productName || "Select product..."
+                                : "Select product..."}
+                            </span>
+                            <ChevronDown className="w-4 h-4 text-[#8A8B8C] flex-shrink-0" />
+                          </button>
+                          {/* Unit selector for products with multiple selling units */}
+                          {hasMultipleUnits && formData.orderType !== "sample" && (
+                            <select
+                              value={item.unit || "each"}
+                              onChange={(e) => {
+                                const unit = sellingUnits.find((u: any) => u.unit === e.target.value);
+                                if (unit) {
+                                  const updated = [...formData.items];
+                                  updated[index] = {
+                                    ...updated[index],
+                                    unit: unit.unit,
+                                    conversion: unit.conversion,
+                                    unitLabel: unit.label,
+                                    unitPrice: 0, // reset custom price so tier price recalculates
+                                  };
+                                  setFormData({ ...formData, items: updated });
+                                }
+                              }}
+                              className="input-field w-32 text-xs"
+                            >
+                              {sellingUnits.map((u: any) => (
+                                <option key={u.unit} value={u.unit}>{u.label}</option>
+                              ))}
+                            </select>
+                          )}
+                          {(() => {
+                            const allowEdit = !(formData.orderType === "sample" && !sampleOverrideRef.current);
+                            if (!allowEdit) {
+                              return <div className="w-20 p-2 rounded-lg text-center text-sm font-display" style={{ backgroundColor: "rgba(212, 168, 67, 0.12)", color: "#D4A843" }}>{item.quantity}</div>;
+                            }
+                            return <input type="number" value={item.quantity} onChange={(e) => handleUpdateItem(index, "quantity", parseInt(e.target.value) || 1)} className="input-field w-20" min={1} max={(editingOrder && isAdmin) ? undefined : (availInUnit > 0 ? availInUnit : undefined)} />;
+                          })()}
+                          <button type="button" onClick={() => handleRemoveItem(index)} className="p-2 hover:text-[#EF4444] cursor-pointer"><X className="w-4 h-4 text-[#8A8B8C]" /></button>
                         </div>
-                        <div className="mt-3 space-y-2">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setApprovalInfo(null);
-                              handleSubmit({ preventDefault: () => {} } as any, true);
-                            }}
-                            className="w-full text-sm font-body font-medium"
-                            style={{ backgroundColor: "rgba(245, 158, 11, 0.1)", color: "#F59E0B", border: "1px solid rgba(245, 158, 11, 0.3)", padding: "10px 16px", borderRadius: 8 }}
-                          >
-                            Override — Send Anyway
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setApprovalInfo(null)}
-                            className="w-full btn-secondary text-sm"
-                          >
-                            Cancel
-                          </button>
+                        {item.stockItemId > 0 && (
+                          <div className="space-y-2">
+                            <div className="flex items-center gap-3">
+                              <span className="text-xs text-[#8A8B8C]">Available Stock:</span>
+                              <span className={`text-sm font-display font-semibold ${availSOH <= 0 ? "text-[#EF4444]" : "text-[#4ADE80]"}`}>
+                                {availSOH} kg
+                                {hasMultipleUnits && (
+                                  <span className="text-[#8A8B8C] font-normal"> ({availInUnit} {selectedUnit?.label || "units"})</span>
+                                )}
+                                {availSOH <= 0 && <span className="ml-2"><AlertTriangle className="w-3 h-3 inline" /> OUT OF STOCK</span>}
+                              </span>
+                            </div>
+                            {/* In-progress orders for this product */}
+                            {inProgressOrders.length > 0 && (
+                              <div className="p-2 rounded-lg" style={{ backgroundColor: "rgba(99, 102, 241, 0.06)", border: "1px solid rgba(99, 102, 241, 0.15)" }}>
+                                <div className="text-xs text-[#6366F1] mb-1"><Info className="w-3 h-3 inline mr-1" />Stock committed by other orders:</div>
+                                {inProgressOrders.map((io: any, idx: number) => (
+                                  <div key={idx} className="flex items-center justify-between text-xs">
+                                    <span className="text-[#8A8B8C]">{io.orderNumber}</span>
+                                    <span className="font-mono-data" style={{ color: STATUS_LABELS[io.status]?.color }}>{io.qty} units — {STATUS_LABELS[io.status]?.label || io.status}</span>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                            <div className="flex items-center gap-4 flex-wrap">
+                              {formData.orderType === "sample" ? (
+                                // Sample orders: show ONLY corporate price, no custom input, no special badge
+                                <div className="flex items-center gap-2 text-xs">
+                                  <span className="text-[#8A8B8C]">corporate:</span>
+                                  <span className="font-display" style={{ color: "#D4A843" }}>
+                                    R {(tierPrice * conversion).toFixed(2)}
+                                    {hasMultipleUnits && <span className="text-[#8A8B8C] font-normal text-[10px]"> / {selectedUnit?.label || "unit"}</span>}
+                                  </span>
+                                  <span className="text-[#8A8B8C] text-[10px]">(Sample — Corporate Price)</span>
+                                </div>
+                              ) : (
+                                <>
+                                  <div className="flex items-center gap-2 text-xs">
+                                    <span className="text-[#8A8B8C]">{formData.priceTier}:</span>
+                                    <span className="font-display" style={{ color: PRICE_TIERS.find((t) => t.key === formData.priceTier)?.color }}>
+                                      R {(tierPrice * conversion).toFixed(2)}
+                                      {hasMultipleUnits && <span className="text-[#8A8B8C] font-normal text-[10px]"> / {selectedUnit?.label || "unit"}</span>}
+                                    </span>
+                                  </div>
+                                  {hasSpecial && !isCustom && <span className="status-badge text-xs" style={{ backgroundColor: "rgba(212, 168, 67, 0.12)", color: "#D4A843" }}><Tag className="w-3 h-3" /> Special: R {(effectivePrice * conversion).toFixed(2)}</span>}
+                                  <div className="flex items-center gap-2 ml-auto">
+                                    <span className="text-xs text-[#8A8B8C]">Custom Price (R):</span>
+                                    <input type="number" step="0.01" value={item.unitPrice || ""} onChange={(e) => handleUpdateItem(index, "unitPrice", parseFloat(e.target.value) || 0)} className="input-field w-28 text-sm" placeholder={`${(effectivePrice * conversion).toFixed(2)}`} min={0} />
+                                    {isCustom && <span className="status-badge text-xs" style={{ backgroundColor: "rgba(99, 102, 241, 0.12)", color: "#6366F1" }}>Custom</span>}
+                                  </div>
+                                </>
+                              )}
+                              <div className="font-display font-semibold text-sm text-white">= R {((item.unitPrice || effectivePrice * conversion) * item.quantity).toFixed(2)}</div>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+                <button type="button" onClick={handleAddItem} className="btn-secondary text-xs mt-3"><Plus className="w-3 h-3" /> Add Item</button>
+              </div>
+
+              <div>
+                <label className="label-text block mb-1.5">Delivery Address</label>
+                <textarea value={formData.deliveryAddress} onChange={(e) => setFormData({ ...formData, deliveryAddress: e.target.value })} className="input-field" rows={2} />
+              </div>
+              <div>
+                <label className="label-text block mb-1.5">Delivery Date *</label>
+                <input type="date" value={formData.deliveryDate} onChange={(e) => setFormData({ ...formData, deliveryDate: e.target.value })} className="input-field" min={new Date().toISOString().slice(0, 10)} />
+                <div style={{ fontSize: 11, color: "#8A8B8C", marginTop: 4 }}>Select the date the order must be delivered to the customer</div>
+              </div>
+              <div><label className="label-text block mb-1.5">Notes</label><textarea value={formData.notes} onChange={(e) => setFormData({ ...formData, notes: e.target.value })} className="input-field" rows={2} /></div>
+
+              {!orderCheck.valid && formData.items.length > 0 && (
+                <div className="p-3 rounded-lg text-sm" style={{ backgroundColor: "rgba(239, 68, 68, 0.08)", border: "1px solid rgba(239, 68, 68, 0.2)", color: "#EF4444" }}><AlertTriangle className="w-4 h-4 inline mr-2" />{orderCheck.error}</div>
+              )}
+
+              {(orderCheck as any).warning && formData.items.length > 0 && (
+                <div className="p-3 rounded-lg text-sm" style={{ backgroundColor: "rgba(245, 158, 11, 0.08)", border: "1px solid rgba(245, 158, 11, 0.3)", color: "#F59E0B", whiteSpace: "pre-line" }}><AlertTriangle className="w-4 h-4 inline mr-2" />{(orderCheck as any).warning}</div>
+              )}
+
+              {/* Admin Override — below-corporate pricing or customer blocking */}
+              {(() => {
+                if (formData.orderType === "quote" || !isSuperAdmin) return null;
+                const validItems = formData.items.filter((i) => Number(i.stockItemId) > 0 && Number(i.quantity) > 0);
+                const belowItems: string[] = [];
+                for (const item of validItems) {
+                  if (item.unitPrice && item.unitPrice > 0) {
+                    const stock = (stockItems || []).find((s) => Number(s.id) === Number(item.stockItemId));
+                    if (stock) {
+                      const conversion = item.conversion || 1;
+                      const corporateFloor = Number(stock.corporatePrice || 0) * conversion;
+                      if (corporateFloor > 0 && item.unitPrice < corporateFloor * 0.99) {
+                        belowItems.push(`${stock.productName}: R${item.unitPrice.toFixed(2)} (floor R${corporateFloor.toFixed(2)})`);
+                      }
+                    }
+                  }
+                }
+                // Check customer blocking conditions
+                const customer = (customers || []).find((c) => String(c.id) === String(formData.customerId));
+                const blockingReasons: string[] = [];
+                if (customer) {
+                  if (customer.isActive === false) blockingReasons.push("Customer account is INACTIVE");
+                  const creditLimit = Number(customer.creditLimit || 0);
+                  if (creditLimit > 0 && formData.paymentTerms !== "cod") {
+                    const outstanding = (invoices || [])
+                      .filter((inv: any) => inv.customerId == customer.id && inv.status !== "cancelled" && (inv.balanceDue || 0) > 0.01)
+                      .reduce((sum: number, inv: any) => sum + (inv.balanceDue || 0), 0);
+                    if (outstanding >= creditLimit) blockingReasons.push(`Credit limit exceeded (R${outstanding.toFixed(2)} / R${creditLimit.toFixed(2)})`);
+                  }
+                  if (formData.paymentTerms === "cod" && formData.orderType !== "sample") {
+                    const twoDaysAgo = new Date(Date.now() - 2 * 86400000);
+                    const unpaidCOD = (invoices || [])
+                      .filter((inv: any) => {
+                        if (inv.customerId != customer.id) return false;
+                        if (inv.status === "cancelled") return false;
+                        if ((inv.balanceDue || 0) <= 0.01) return false;
+                        return new Date(inv.invoiceDate || inv.createdAt) < twoDaysAgo;
+                      });
+                    if (unpaidCOD.length > 0) {
+                      const totalUnpaid = unpaidCOD.reduce((s: number, inv: any) => s + (inv.balanceDue || 0), 0);
+                      blockingReasons.push(`COD unpaid >2 days: ${unpaidCOD.length} invoice(s), R${totalUnpaid.toFixed(2)}`);
+                    }
+                  }
+                }
+                if (belowItems.length === 0 && blockingReasons.length === 0) return null;
+                // BELOW-CORPORATE: David-only approval. Other super admins get a hard
+                // block with NO override checkbox — adjust the price or contact David.
+                if (belowItems.length > 0 && !isDavid) {
+                  return (
+                    <div className="p-3 rounded-lg text-sm" style={{ backgroundColor: "rgba(239, 68, 68, 0.08)", border: "1px solid rgba(239, 68, 68, 0.2)" }}>
+                      <div className="flex items-start gap-2">
+                        <AlertTriangle className="w-4 h-4 text-[#EF4444] flex-shrink-0 mt-0.5" />
+                        <div className="text-[#EF4444]">
+                          <strong>PRICE BELOW CORPORATE FLOOR — approval restricted</strong>
+                          <div className="text-xs mt-1 opacity-80">{belowItems.join(" | ")}</div>
+                          <div className="text-xs mt-1 opacity-80">Only David (Super Admin) can approve below-corporate pricing. Adjust the price to the corporate floor or contact David.</div>
                         </div>
                       </div>
                     </div>
+                  );
+                }
+                return (
+                  <div className="p-3 rounded-lg text-sm" style={{ backgroundColor: "rgba(245, 158, 11, 0.08)", border: "1px solid rgba(245, 158, 11, 0.3)" }}>
+                    <div className="flex items-start gap-2 mb-2">
+                      <AlertTriangle className="w-4 h-4 text-[#F59E0B] flex-shrink-0 mt-0.5" />
+                      <div className="text-[#F59E0B]">
+                        <strong>Admin Approval Required</strong>
+                        {belowItems.length > 0 && (
+                          <div className="text-xs mt-1 opacity-80">Below corporate: {belowItems.join(" | ")}</div>
+                        )}
+                        {blockingReasons.length > 0 && (
+                          <div className="text-xs mt-1 opacity-80">{blockingReasons.join(" | ")}</div>
+                        )}
+                      </div>
+                    </div>
+                    <label className="flex items-center gap-2 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={adminOverride}
+                        onChange={(e) => { setAdminOverride(e.target.checked); if (!e.target.checked) setAdminPin(""); }}
+                        className="w-4 h-4 rounded accent-[#D4A843]"
+                      />
+                      <span className="text-[#E8E8E9] text-xs">I am a Super Admin — approve this order</span>
+                    </label>
+                    {adminOverride && (
+                      <div className="mt-2">
+                        <label className="label-text block mb-1 text-xs">Enter your PIN to approve</label>
+                        <input
+                          type="password"
+                          inputMode="numeric"
+                          maxLength={6}
+                          value={adminPin}
+                          onChange={(e) => setAdminPin(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                          placeholder="Enter PIN"
+                          className="input-field w-32 text-sm"
+                          autoComplete="off"
+                        />
+                      </div>
+                    )}
                   </div>
-                )}
+                );
+              })()}
 
-                <div className="flex gap-3 pt-4" style={{ borderTop: "1px solid #2A2B2C" }}>
-                  <button
-                    type="submit"
-                    disabled={!orderCheck || createOrder.isPending || updateOrder.isPending}
-                    className="flex-1 btn-primary"
-                    style={{ opacity: !orderCheck || createOrder.isPending || updateOrder.isPending ? 0.5 : 1, cursor: !orderCheck ? "not-allowed" : "pointer" }}
-                  >
-                    {createOrder.isPending || updateOrder.isPending ? "Saving..." : editingOrder ? "Update Order" : formData.orderType === "quote" ? "Create Quote" : formData.orderType === "sample" ? "Create Sample Order" : "Create Order"}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => { setShowForm(false); setEditingOrder(null); }}
-                    className="btn-secondary"
-                  >
-                    Cancel
-                  </button>
-                </div>
-              </form>
-            </div>
+              <button type="submit" className="btn-primary w-full justify-center" disabled={!orderCheck.valid || createOrder.isPending || updateOrder.isPending}>
+                {createOrder.isPending || updateOrder.isPending ? (
+                  <span className="flex items-center gap-2"><span className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" />Processing...</span>
+                ) : editingOrder ? (
+                  "Update Order"
+                ) : (
+                  "Place Order"
+                )}
+              </button>
+            </form>
           </div>
         </div>
       )}
-
-      {sampleOverrideRef.current && null}
     </div>
   );
-}
-
-function reloadForInvoice() {
-  // Ensure dataService has the latest localStorage data before generating
-  import("@/lib/dataService").then(({ reloadFromStorage }) => reloadFromStorage());
 }

@@ -8,6 +8,7 @@ import {
   needsPickerConfirm, ensureFactoryCancelFlag, confirmFactoryReturn,
 } from "@/lib/factoryCancel";
 import { amendOrderAfterPicking, reportShortStock, buildOrderTrail } from "@/lib/factoryScenarios";
+import { getStorageItem, setStorageItem } from "@/lib/compressedStorage";
 
 /**
  * PHASE 2 — DIGITAL PICKING VIEW (factory floor)
@@ -177,7 +178,11 @@ export default function PickingView() {
     const key = `${order.id}:${itemIndex}`;
     setBusyKey(key);
     try {
-      const raw = localStorage.getItem("sgf_orders");
+      // v2.13.5 — sgf_orders is LZ-compressed by the storage wrapper; raw
+      // localStorage reads return the compressed blob and JSON.parse throws,
+      // which silently killed every pick tap. Use the wrapper (reads both the
+      // legacy compressed format and plain JSON).
+      const raw = getStorageItem("sgf_orders");
       const all: any[] = raw ? JSON.parse(raw) : [];
       const idx = all.findIndex((o: any) => o.id == order.id);
       if (idx < 0 || !all[idx].items || !all[idx].items[itemIndex]) return;
@@ -191,11 +196,15 @@ export default function PickingView() {
       // Script (Cluster 2): the office queue shows when picking started.
       const pickStart = all[idx].pickingStartedAt ? {} : { pickingStartedAt: new Date().toISOString(), pickingStartedBy: user?.name || "" };
       all[idx] = { ...all[idx], ...pickStart, items, updatedAt: new Date().toISOString() };
-      localStorage.setItem("sgf_orders", JSON.stringify(all));
+      setStorageItem("sgf_orders", JSON.stringify(all));
       reloadFromStorage(["sgf_orders"]);
       try { await pushOrder(all[idx]); } catch (e: any) { console.warn("[PickingView] Firebase push:", e?.message); }
       window.dispatchEvent(new CustomEvent("firebaseDataReceived", { detail: { type: "orders", count: 1 } }));
       await utils.order.list.invalidate();
+    } catch (e: any) {
+      // Never leave the picker with a dead button — say something.
+      console.warn("[PickingView] pick toggle:", e?.message);
+      alert("Could not update this item — please try again.");
     } finally {
       setBusyKey(null);
     }
@@ -209,12 +218,12 @@ export default function PickingView() {
     const items = order.items || [];
     if (items.length === 0 || items.some((it: any) => !it.picked)) return;
     try {
-      const raw = localStorage.getItem("sgf_orders");
+      const raw = getStorageItem("sgf_orders");
       const all: any[] = raw ? JSON.parse(raw) : [];
       const idx = all.findIndex((o: any) => o.id == order.id);
       if (idx >= 0) {
         all[idx] = { ...all[idx], status: "ready", pickingCompletedAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
-        localStorage.setItem("sgf_orders", JSON.stringify(all));
+        setStorageItem("sgf_orders", JSON.stringify(all));
         reloadFromStorage(["sgf_orders"]);
         try { await pushOrder(all[idx]); } catch (e: any) { console.warn("[PickingView] Firebase push:", e?.message); }
         window.dispatchEvent(new CustomEvent("firebaseDataReceived", { detail: { type: "orders", count: 1 } }));

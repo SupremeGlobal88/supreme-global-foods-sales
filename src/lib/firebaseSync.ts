@@ -3,149 +3,105 @@
  * =============================================================================
  * Setup: Go to Settings > Cloud Sync in the app and paste your Firebase config.
  * Or: Set the config in localStorage key "sgf_firebase_config" as JSON.
+ *
+ * To get a Firebase config:
+ * 1. Go to https://console.firebase.google.com/
+ * 2. Create a project
+ * 3. Go to Project Settings > General
+ * 4. Scroll down to "Your apps" and copy the config object
+ * 5. Paste it into the app's Settings > Cloud Sync page
+ * =============================================================================
  */
 
+import { reloadFromStorage } from "./dataService";
+import { getStorageItem, setStorageItem, removeStorageItem } from "./compressedStorage";
 import { initializeApp, getApps } from "firebase/app";
-import { getDatabase, ref, set, get, update, remove, onValue, off, onDisconnect } from "firebase/database";
+import {
+  getDatabase,
+  ref,
+  set,
+  onValue,
+  update,
+  get,
+  onDisconnect,
+  remove,
+} from "firebase/database";
 import { getStorage, ref as storageRef, uploadString, getDownloadURL } from "firebase/storage";
 import { getAuth, signInAnonymously } from "firebase/auth";
-import { reloadFromStorage, pullFromCloud, getCurrentUserRole } from "./dataService";
-import { getStorageItem, setStorageItem, removeStorageItem } from "./compressedStorage";
-import { pushCheckin, pushAppointment, pushFollowUp, pushCollectionNote, pushCollectionPromise, pushFollowUpAction, pushInvoice, pushOrder } from "./dataServiceExtras";
 
-let config: any = null;
+const CONFIG_KEY = "sgf_firebase_config";
+
+/** Firebase RTDB keys cannot contain ".", "#", "$", "[", or "]".
+ *  This function sanitizes any ID to be a valid Firebase key. */
+function safeFbKey(id: any): string {
+  // Firebase RTDB path separator is / — MUST escape it or keys become nested paths
+  return String(id).replace(/[.#$[\]\/]/g, '_');
+}
+
+// Supreme Global Foods Firebase — auto-connects
+const DEFAULT_CONFIG = {
+  apiKey: "AIzaSyAj68G-CmO9ImmBB5MgPwlas389gHWqPu8",
+  authDomain: "supreme-global-foods-835b0.firebaseapp.com",
+  databaseURL: "https://supreme-global-foods-835b0-default-rtdb.firebaseio.com",
+  projectId: "supreme-global-foods-835b0",
+  storageBucket: "supreme-global-foods-835b0.firebasestorage.app",
+  messagingSenderId: "570220829537",
+  appId: "1:570220829537:web:3c8d3c870887e9cc7a4320",
+};
+
+export function getConfigFromStorage(): any {
+  try {
+    const stored = getStorageItem(CONFIG_KEY);
+    if (stored) {
+      const parsed = JSON.parse(stored);
+      if (parsed && parsed.apiKey && !parsed.apiKey.includes("PLACEHOLDER")) {
+        return parsed;
+      }
+    }
+  } catch { /* ignore */ }
+  // Return the built-in real config — no setup needed
+  return DEFAULT_CONFIG;
+}
+
 let db: any = null;
+let config: any = null;
 let listeners: Array<() => void> = [];
-let connectionListener: (() => void) | null = null;
+
+/** Upload guard: when >0, onValue should NOT overwrite localStorage.
+ *  Prevents partial Firebase snapshots during bulk upload from reverting localStorage.
+ *  Deletions are NOT uploads — this is 0 during delete, so onValue saves normally. */
 let uploadInProgress = 0;
 
-const DEVICE_ID_KEY = "sgf_device_id";
-const HEARTBEAT_KEY = "sgf_device_heartbeat";
-const HOST_LEASE_KEY = "sgf_sync_host";
-const HEARTBEAT_INTERVAL = 5000;
-const HOST_TIMEOUT = 15000;
+/** Session-level guard: pullFromCloud should only run once per session.
+ *  Real-time subscriptions handle ongoing sync after initial pull. */
+let pullFromCloudDone = false;
 
-export function isFirebaseReady(): boolean {
-  return !!db;
+/** Connection state monitoring */
+let connectionListener: (() => void) | null = null;
+let isFirebaseConnected = false;
+let connectionCallbacks: Array<(connected: boolean) => void> = [];
+
+export function onConnectionChange(cb: (connected: boolean) => void) {
+  connectionCallbacks.push(cb);
+  cb(isFirebaseConnected);
+  return () => { connectionCallbacks = connectionCallbacks.filter((c) => c !== cb); };
 }
 
-function safeFbKey(id: any): string {
-  return String(id).replace(/[.#$\[\]\/]/g, "_");
+export function getConnectionState() { return isFirebaseConnected; }
+
+function setConnectionState(connected: boolean) {
+  if (isFirebaseConnected === connected) return;
+  isFirebaseConnected = connected;
+  connectionCallbacks.forEach((cb) => cb(connected));
 }
 
-export function setFirebaseConfig(cfg: any): void {
-  config = cfg;
-}
-
-function getFirebaseConfig(): any {
-  if (config) return config;
-  try {
-    const raw = localStorage.getItem("sgf_firebase_config");
-    if (raw) { config = JSON.parse(raw); return config; }
-  } catch { /* ignore */ }
-  // Hardcoded fallback so the app works even without setup
-  config = {
-    apiKey: "AIzaSyBptGVFALPzI6Y9-93MH4c2BsTyb3CfHa4",
-    authDomain: "supreme-global-foods-835b0.firebaseapp.com",
-    databaseURL: "https://supreme-global-foods-835b0-default-rtdb.firebaseio.com",
-    projectId: "supreme-global-foods-835b0",
-    storageBucket: "supreme-global-foods-835b0.firebasestorage.app",
-    messagingSenderId: "583144238122",
-    appId: "1:583144238122:web:cd0158a71f9ceb40f01a12",
-  };
-  return config;
-}
-
-function getDeviceId(): string {
-  let id = localStorage.getItem(DEVICE_ID_KEY);
-  if (!id) {
-    id = "dev-" + Math.random().toString(36).slice(2, 10);
-    localStorage.setItem(DEVICE_ID_KEY, id);
-  }
-  return id;
-}
-
-// ---------------------------------------------------------------------------
-// Connection status + offline queue
-// ---------------------------------------------------------------------------
-
-export function getConnectionStatus(): { connected: boolean; lastHeartbeat: number | null } {
-  const raw = localStorage.getItem(HEARTBEAT_KEY);
-  const last = raw ? Number(raw) : null;
-  const connected = last !== null && Date.now() - last < HOST_TIMEOUT;
-  return { connected, lastHeartbeat: last };
-}
-
-const PENDING_QUEUE_KEY = "sgf_pending_writes";
-
-function addToPendingQueue(type: string, data: any): void {
-  try {
-    const raw = localStorage.getItem(PENDING_QUEUE_KEY);
-    const queue = raw ? JSON.parse(raw) : [];
-    queue.push({ type, data, queuedAt: new Date().toISOString() });
-    // Keep the queue bounded so offline bursts don't blow up storage
-    if (queue.length > 500) queue.splice(0, queue.length - 500);
-    localStorage.setItem(PENDING_QUEUE_KEY, JSON.stringify(queue));
-  } catch { /* storage full — drop the write */ }
-}
-
-function readPendingQueue(): Array<{ type: string; data: any; queuedAt: string }> {
-  try {
-    const raw = localStorage.getItem(PENDING_QUEUE_KEY);
-    return raw ? JSON.parse(raw) : [];
-  } catch { return []; }
-}
-
-function clearPendingQueue(): void {
-  try { localStorage.removeItem(PENDING_QUEUE_KEY); } catch { /* ignore */ }
-}
-
-export async function flushPendingPushes(): Promise<number> {
-  if (!db) return 0;
-  const queue = readPendingQueue();
-  if (queue.length === 0) return 0;
-  const failures: typeof queue = [];
-  for (const item of queue) {
-    try {
-      await pushByType(item.type, item.data);
-    } catch {
-      failures.push(item);
-    }
-  }
-  if (failures.length > 0) {
-    try { localStorage.setItem(PENDING_QUEUE_KEY, JSON.stringify(failures)); } catch { /* ignore */ }
-  } else {
-    clearPendingQueue();
-  }
-  return queue.length - failures.length;
-}
-
-async function pushByType(type: string, data: any): Promise<void> {
-  switch (type) {
-    case "order": await pushOrder(data); break;
-    case "invoice": await pushInvoice(data); break;
-    case "customer": await pushCustomer(data); break;
-    case "stock": await pushStock(data); break;
-    case "user": await pushUser(data); break;
-    case "salesRep": await pushSalesRep(data); break;
-    case "corporateCustomer": await pushCorporateCustomer(data); break;
-    case "purchaseOrder": await pushPurchaseOrder(data); break;
-    case "barrel": await pushBarrel(data); break;
-    case "coc": await pushCOC(data); break;
-    case "creditNote": await pushCreditNote(data); break;
-    case "checkin": await pushCheckin(data); break;
-    case "appointment": await pushAppointment(data); break;
-    case "followUp": await pushFollowUp(data); break;
-    case "collectionNote": await pushCollectionNote(data); break;
-    case "collectionPromise": await pushCollectionPromise(data); break;
-    case "followUpAction": await pushFollowUpAction(data); break;
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Init
-// ---------------------------------------------------------------------------
-
+/** v2.13.4 — Anonymous Auth hardening.
+ *  The app silently signs each device in with Firebase Anonymous Auth so the
+ *  Realtime Database and Storage rules can later require an authenticated
+ *  request (closing the "anyone with the URL" hole). Fire-and-forget: sync
+ *  keeps working either way; the SDK attaches the token to every call
+ *  automatically once signed in. Rules stay open until the console rules are
+ *  tightened, so nothing breaks in the meantime. */
 let anonAuthPromise: Promise<any> | null = null;
 function ensureAnonymousAuth(app: any): Promise<any> {
   if (!anonAuthPromise) {
@@ -156,6 +112,7 @@ function ensureAnonymousAuth(app: any): Promise<any> {
         const cred = await signInAnonymously(auth);
         return cred.user;
       } catch (e: any) {
+        // Anonymous provider not enabled yet, or transient failure — retry next init.
         anonAuthPromise = null;
         console.warn("[firebaseSync] anonymous auth deferred:", e?.code || "unknown");
         return null;
@@ -165,124 +122,442 @@ function ensureAnonymousAuth(app: any): Promise<any> {
   return anonAuthPromise;
 }
 
-export async function initFirebase(): Promise<boolean> {
-  if (db) return true;
-  const cfg = getFirebaseConfig();
-  if (!cfg || !cfg.databaseURL) return false;
+/** Set up Firebase connection state monitoring */
+function monitorConnection() {
+  if (!db) return;
+  const connectedRef = ref(db, ".info/connected");
+  if (connectionListener) connectionListener();
+  connectionListener = onValue(connectedRef, (snap: any) => {
+    setConnectionState(snap.val() === true);
+  });
+}
+export function initFirebase(userConfig?: any): boolean {
+  // If user provides config, save it
+  if (userConfig && userConfig.apiKey && !userConfig.apiKey.includes("PLACEHOLDER")) {
+    config = userConfig;
+    try { setStorageItem(CONFIG_KEY, JSON.stringify(userConfig)); } catch { /* ignore */ }
+  }
+
+  // Try to get config from storage if not already set
+  if (!config) {
+    config = getConfigFromStorage();
+  }
+
+  // No valid config? Can't initialize
+  if (!config || !config.apiKey || config.apiKey.includes("PLACEHOLDER")) {
+    return false;
+  }
+
+  // Already initialized with same config?
+  const existingApps = getApps();
+  if (existingApps.length > 0) {
+    db = getDatabase(existingApps[0]);
+    ensureAnonymousAuth(existingApps[0]).catch(() => {});
+    monitorConnection();
+    return true;
+  }
 
   try {
-    const existing = getApps();
-    const app = existing.length > 0 ? existing[0] : initializeApp(cfg);
+    const app = initializeApp(config);
     db = getDatabase(app);
-    // v2.13.4 — silent anonymous sign-in so DB/Storage rules can later require
-    // auth without breaking existing devices. Fire-and-forget: if it fails
-    // (provider not enabled yet) the app still works while rules are open.
     ensureAnonymousAuth(app).catch(() => {});
-
-    // Connection monitoring
-    const connectedRef = ref(db, ".info/connected");
-    connectionListener = onValue(connectedRef, (snap: any) => {
-      const connected = snap.val() === true;
-      try {
-        localStorage.setItem(HEARTBEAT_KEY, String(Date.now()));
-      } catch { /* ignore */ }
-      if (connected) {
-        // flush any writes queued while offline
-        flushPendingPushes();
-        try { window.dispatchEvent(new CustomEvent("sgf:firebaseConnected")); } catch { /* ignore */ }
-      } else {
-        try { window.dispatchEvent(new CustomEvent("sgf:firebaseDisconnected")); } catch { /* ignore */ }
-      }
-    });
+    monitorConnection();
 
     return true;
-  } catch (err) {
-    console.error("[firebaseSync] init failed:", err);
-    db = null;
+  } catch (e: any) {
+
     return false;
   }
 }
 
-// ---------------------------------------------------------------------------
-// Host election — whichever tab holds the lease pushes; others listen
-// ---------------------------------------------------------------------------
+/** Returns true if Firebase is ready to use */
+export function isFirebaseReady(): boolean {
+  if (db) return true;
+  return initFirebase();
+}
 
-export function getSyncHostInfo(): { hostId: string | null; isMe: boolean; heartbeat: number | null } {
-  const raw = localStorage.getItem(HOST_LEASE_KEY);
-  const lease = raw ? JSON.parse(raw) : null;
+/** Get current config status */
+export function getFirebaseConfig(): { configured: boolean; projectId?: string } {
+  const cfg = getConfigFromStorage();
   return {
-    hostId: lease?.id ?? null,
-    isMe: lease?.id === getDeviceId(),
-    heartbeat: lease?.at ?? null,
+    configured: !!(cfg && cfg.apiKey && !cfg.apiKey.includes("PLACEHOLDER")),
+    projectId: cfg?.projectId,
   };
 }
 
-// ---------------------------------------------------------------------------
-// Subscriptions (cloud → local)
-// ---------------------------------------------------------------------------
-
-function createSubscription(nodeName: string, storageKey: string, handler: (items: any[]) => void) {
-  if (!db) return () => {};
-  const nodeRef = ref(db, nodeName);
-  const listener = onValue(nodeRef, (snap: any) => {
-    const val = snap.val();
-    if (val === null || val === undefined) return;
-    let items: any[] = [];
-    if (Array.isArray(val)) {
-      items = val.filter(Boolean);
-    } else if (typeof val === "object") {
-      items = Object.entries(val).map(([id, data]) => ({ id, ...(data as any) }));
-    }
-    // While we are uploading a batch for this key, ignore the resulting echo
-    // for a short window so we never overwrite fresher local data with stale.
-    if (uploadInProgress > 0) {
-      return;
-    }
-    handler(items);
-  });
-  listeners.push(() => off(nodeRef, "value", listener));
-  return () => off(nodeRef, "value", listener);
+/** Save config from user input */
+export function saveFirebaseConfig(userConfig: any): boolean {
+  try {
+    setStorageItem(CONFIG_KEY, JSON.stringify(userConfig));
+    config = userConfig;
+    return initFirebase(userConfig);
+  } catch {
+    return false;
+  }
 }
 
-function handleReceived(nodeName: string, storageKey: string) {
-  return (items: any[]) => {
-    // Strip _syncedAt so local data stays clean
-    const cleaned = items.map((it: any) => {
-      if (it && typeof it === "object") {
-        const { _syncedAt, ...rest } = it;
-        return rest;
-      }
-      return it;
-    });
-    setStorageItem(storageKey, JSON.stringify(cleaned));
-    try {
-      window.dispatchEvent(
-        new CustomEvent("firebaseDataReceived", { detail: { type: nodeName, count: cleaned.length } })
-      );
-    } catch { /* ignore */ }
-  };
+/** Clear config */
+export function clearFirebaseConfig(): void {
+  removeStorageItem(CONFIG_KEY);
+  config = null;
+  db = null;
 }
 
-export function showSyncBanner(online: boolean): void {
-  const bannerId = "sgf-sync-banner";
-  let el = document.getElementById(bannerId);
-  if (online) {
-    if (el) { el.remove(); }
+// =============================================================================
+// PENDING PUSH QUEUE: Store items that couldn't be pushed because Firebase was
+// offline. When Firebase comes back online, we flush the queue automatically.
+// =============================================================================
+const PENDING_QUEUE_KEY = "sgf_pendingPushQueue";
+
+type PendingPush = { type: string; item: any; timestamp: number };
+
+function getPendingQueue(): PendingPush[] {
+  try {
+    const raw = getStorageItem(PENDING_QUEUE_KEY);
+    if (raw) return JSON.parse(raw);
+  } catch { /* ignore */ }
+  return [];
+}
+
+function savePendingQueue(queue: PendingPush[]): void {
+  try {
+    setStorageItem(PENDING_QUEUE_KEY, JSON.stringify(queue));
+  } catch { /* ignore */ }
+}
+
+function addToPendingQueue(type: string, item: any): void {
+  const queue = getPendingQueue();
+  // Don't add duplicates for the same item (by id)
+  const existingIdx = queue.findIndex(
+    (p) => p.item?.id != null && p.item.id == item?.id && p.type === type
+  );
+  if (existingIdx >= 0) {
+    queue[existingIdx] = { type, item, timestamp: Date.now() };
+  } else {
+    queue.push({ type, item, timestamp: Date.now() });
+  }
+  savePendingQueue(queue);
+
+}
+
+/** Flush all pending pushes to Firebase. Called when Firebase becomes ready. */
+export async function flushPendingPushes(): Promise<void> {
+  if (!isFirebaseReady()) {
+
     return;
   }
-  if (!el) {
-    el = document.createElement("div");
-    el.id = bannerId;
-    el.style.cssText =
-      "position:fixed;top:0;left:0;right:0;z-index:9999;background:#F59E0B;color:#000;" +
-      "padding:8px 16px;font:600 13px/1.4 system-ui;text-align:center;";
-    document.body.appendChild(el);
+  const queue = getPendingQueue();
+  if (queue.length === 0) return;
+
+  const remaining: PendingPush[] = [];
+
+  for (const { type, item } of queue) {
+    try {
+      switch (type) {
+        case "customer": await pushOneCustomer(item); break;
+        case "order": await pushOrder(item); break;
+        case "invoice": await pushInvoice(item); break;
+        case "appointment": await pushAppointment(item); break;
+        case "checkin": await pushCheckin(item); break;
+        case "user": await pushUser(item); break;
+        case "salesRep": await pushSalesRep(item); break;
+        case "stock": await pushOneStockItem(item); break;
+        case "corporateCustomer": await pushCorporateCustomer(item); break;
+        case "purchaseOrder": await pushPurchaseOrder(item); break;
+        case "barrel": await pushBarrel(item); break;
+        case "coc": await pushCOC(item); break;
+        case "followUp": await pushFollowUp(item); break;
+        case "followUpAction": await pushFollowUpAction(item); break;
+        case "receipt": await pushOneReceipt(item); break;
+        default: /* ignore */
+      }
+    } catch (e: any) {
+
+      remaining.push({ type, item, timestamp: Date.now() });
+    }
   }
-  el.textContent = "Offline — changes are saved on this device and will sync when you are back online.";
+
+  savePendingQueue(remaining);
+
 }
 
-function getLastEventSource(): string {
-  try { return localStorage.getItem("sgf_last_event_source") || ""; } catch { return ""; }
+// =============================================================================
+// PUSH: Save a single item to Firebase
+// =============================================================================
+
+export async function pushOrder(order: any): Promise<boolean> {
+  if (!isFirebaseReady()) { addToPendingQueue("order", order); return false; }
+  try {
+    await set(ref(db, `orders/${safeFbKey(order.id)}`), { ...order, _syncedAt: Date.now() });
+
+    return true;
+  } catch (e: any) { return false; }
+}
+
+export async function pushCheckin(checkin: any): Promise<void> {
+  if (!isFirebaseReady()) { addToPendingQueue("checkin", checkin); return; }
+  try {
+    await set(ref(db, `checkins/${safeFbKey(checkin.id)}`), { ...checkin, _syncedAt: Date.now() });
+  } catch { /* ignore */ }
+}
+
+export async function pushAppointment(appointment: any): Promise<void> {
+  if (!isFirebaseReady()) { addToPendingQueue("appointment", appointment); return; }
+  try {
+    await set(ref(db, `appointments/${safeFbKey(appointment.id)}`), { ...appointment, _syncedAt: Date.now() });
+  } catch { /* ignore */ }
+}
+
+export async function pushInvoice(invoice: any): Promise<{ success: boolean; error?: string }> {
+  if (!isFirebaseReady()) { addToPendingQueue("invoice", invoice); return { success: false, error: "Firebase not ready — queued for sync" }; }
+  if (!invoice || !invoice.id) return { success: false, error: "Invalid invoice (no id)" };
+  try {
+    await setByIdField("invoices", cleanForFirebase(invoice));
+    return { success: true };
+  } catch (e: any) {
+
+    return { success: false, error: e.message };
+  }
+}
+
+/** Push all invoices to Firebase (used after bulk historical import) */
+export async function pushInvoices(invoices: any[]): Promise<{ success: boolean; error?: string }> {
+  if (!isFirebaseReady()) return { success: false, error: "Firebase not ready" };
+  try {
+    await set(ref(db, "invoices"), invoices);
+    return { success: true };
+  } catch (e: any) {
+
+    return { success: false, error: e.message };
+  }
+}
+
+export async function pushOrders(orders: any[]): Promise<{ success: boolean; error?: string }> {
+  if (!isFirebaseReady()) return { success: false, error: "Firebase not ready" };
+  try {
+    await set(ref(db, "orders"), orders);
+    return { success: true };
+  } catch (e: any) {
+    return { success: false, error: e.message };
+  }
+}
+
+/**
+ * Remove an item from Firebase by searching for it by its `id` field and
+ * deleting using the actual Firebase key. This handles both:
+ *   - items stored with numeric array indices (from bulk import)
+ *   - items stored with id-based keys (from individual push)
+ */
+async function removeByIdField(path: string, id: number): Promise<void> {
+  const snap = await get(ref(db, path));
+  if (!snap.exists()) return;
+  const val = snap.val();
+  const entries = Object.entries(val);
+  const isNumericKey = (k: string) => /^\d+$/.test(k);
+  // First pass: prefer numeric keys (originals) over non-numeric (duplicates)
+  for (const [key, item] of entries) {
+    if (isNumericKey(key) && item && (item as any).id == id) {
+      await set(ref(db, `${path}/${key}`), null);
+      return;
+    }
+  }
+  // Second pass: any matching key
+  for (const [key, item] of entries) {
+    if (item && (item as any).id == id) {
+      await set(ref(db, `${path}/${key}`), null);
+      return;
+    }
+  }
+}
+
+export async function removeOrder(id: number): Promise<void> {
+  if (!isFirebaseReady()) return;
+  try { await removeByIdField("orders", id); } catch { /* ignore */ }
+}
+
+export async function removeInvoice(id: number): Promise<void> {
+  if (!isFirebaseReady()) return;
+  try { await removeByIdField("invoices", id); } catch { /* ignore */ }
+}
+
+export async function removeReceipt(id: number): Promise<void> {
+  if (!isFirebaseReady()) return;
+  try { await removeByIdField("receipts", id); } catch { /* ignore */ }
+}
+
+/**
+ * Write an item to Firebase by searching for it by its `id` field and
+ * updating at the existing key. Prefers numeric keys (original bulk-import
+ * entries) over non-numeric keys (duplicate entries from old pushInvoice).
+ * If not found, creates at path/safeFbKey(id).
+ */
+async function setByIdField(path: string, item: any): Promise<void> {
+  if (!item || !item.id) return;
+  const snap = await get(ref(db, path));
+  if (snap.exists()) {
+    const val = snap.val();
+    const entries = Object.entries(val);
+    const isNumericKey = (k: string) => /^\d+$/.test(k);
+    // First pass: prefer numeric keys (originals) over non-numeric (duplicates)
+    for (const [key, entry] of entries) {
+      if (isNumericKey(key) && entry && (entry as any).id == item.id) {
+        await set(ref(db, `${path}/${key}`), item);
+        return;
+      }
+    }
+    // Second pass: any matching key
+    for (const [key, entry] of entries) {
+      if (entry && (entry as any).id == item.id) {
+        await set(ref(db, `${path}/${key}`), item);
+        return;
+      }
+    }
+  }
+  await set(ref(db, `${path}/${safeFbKey(item.id)}`), item);
+}
+
+export async function pushFollowUpAction(action: any): Promise<void> {
+  if (!isFirebaseReady()) { addToPendingQueue("followUpAction", action); return; }
+  try {
+    await set(ref(db, `followUpActions/${safeFbKey(action.id)}`), { ...action, _syncedAt: Date.now() });
+  } catch { /* ignore */ }
+}
+
+export async function pushFollowUp(followUp: any): Promise<void> {
+  if (!isFirebaseReady()) { addToPendingQueue("followUp", followUp); return; }
+  try {
+    await set(ref(db, `followUps/${safeFbKey(followUp.id)}`), { ...followUp, _syncedAt: Date.now() });
+  } catch { /* ignore */ }
+}
+
+export async function pushCollectionNote(note: any): Promise<void> {
+  if (!isFirebaseReady()) return;
+  try {
+    await set(ref(db, `collectionNotes/${safeFbKey(note.id)}`), { ...note, _syncedAt: Date.now() });
+  } catch { /* ignore */ }
+}
+
+export async function pushCollectionPromise(promise: any): Promise<void> {
+  if (!isFirebaseReady()) return;
+  try {
+    await set(ref(db, `collectionPromises/${safeFbKey(promise.id)}`), { ...promise, _syncedAt: Date.now() });
+  } catch { /* ignore */ }
+}
+
+export async function pushAudit(audit: any): Promise<void> {
+  if (!isFirebaseReady()) return;
+  try {
+    await set(ref(db, `auditLog/${safeFbKey(audit.id)}`), { ...audit, _syncedAt: Date.now() });
+  } catch { /* ignore */ }
+}
+
+export async function pushSystemLog(entry: any): Promise<void> {
+  if (!isFirebaseReady()) return;
+  try {
+    const safeId = String(entry.id || Date.now() + Math.random()).replace(/[.#$[\]]/g, '_');
+    await set(ref(db, `systemLogs/${safeId}`), { ...entry, _syncedAt: Date.now() });
+  } catch { /* ignore */ }
+}
+
+// =============================================================================
+// PULL: Load ALL data from Firebase into localStorage
+// =============================================================================
+
+export async function pullFromCloud(): Promise<Record<string, number>> {
+  if (pullFromCloudDone) return {};
+  if (!isFirebaseReady()) return {};
+
+  const counts: Record<string, number> = {};
+
+  async function pullList(path: string, storageKey: string): Promise<void> {
+    try {
+      const snap = await get(ref(db, path));
+      if (snap.exists()) {
+        const val = snap.val();
+        const list = Object.values(val);
+        setStorageItem(storageKey, JSON.stringify(list));
+        counts[path] = list.length;
+      }
+    } catch { /* ignore */ }
+  }
+
+  await pullList("customers", "sgf_customers");
+  await pullList("products", "sgf_products");
+  await pullList("orders", "sgf_orders");
+  await pullList("invoices", "sgf_invoices");
+  await pullList("appointments", "sgf_appointments");
+  await pullList("checkins", "sgf_checkins");
+  await pullList("specialPrices", "sgf_specialPrices");
+  await pullList("auditLog", "sgf_auditLog");
+  await pullList("followUps", "sgf_followUps");
+  await pullList("followUpActions", "sgf_followUpActions");
+  await pullList("collectionNotes", "sgf_collectionNotes");
+  await pullList("collectionPromises", "sgf_collectionPromises");
+  await pullList("accountHolds", "sgf_accountHolds");
+  await pullList("receipts", "sgf_receipts");
+  await pullList("creditNotes", "sgf_creditNotes");
+  await pullList("users", "sgf_users");
+  await pullList("salesReps", "sgf_salesReps");
+  await pullList("corporateCustomers", "sgf_corporateCustomers");
+  await pullList("purchaseOrders", "sgf_purchaseOrders");
+  await pullList("barrels", "sgf_barrels");
+  await pullList("certificatesOfCompliance", "sgf_certificatesOfCompliance");
+  await pullList("packingListLines", "sgf_packingListLines");
+  await pullList("systemLogs", "sgf_systemLogs");
+
+  pullFromCloudDone = true;
+  return counts;
+}
+
+// =============================================================================
+// SUBSCRIPTIONS: Real-time sync FROM Firebase
+// =============================================================================
+
+function createSubscription<T>(
+  path: string,
+  storageKey: string,
+  handler: (items: T[]) => void
+): () => void {
+  if (!db) return () => {};
+  const r = ref(db, path);
+  const unsub = onValue(r, (snap: any) => {
+    if (!snap.exists()) {
+      setStorageItem(storageKey, "[]");
+      handler([]);
+      return;
+    }
+    const val = snap.val();
+    const list: T[] = Object.values(val);
+    // PROTECTION: during bulk upload, onValue fires after each individual write with a
+    // partial snapshot. Don't overwrite localStorage until the upload finishes.
+    // uploadInProgress is 0 during normal operation AND during deletions —
+    // so deletions propagate correctly to localStorage.
+    if (storageKey === "sgf_products" && uploadInProgress > 0) {
+      // Still notify handler so UI refreshes, but don't save partial data to localStorage
+      handler(list);
+      return;
+    }
+    setStorageItem(storageKey, JSON.stringify(list));
+    handler(list);
+  });
+  return unsub;
+}
+
+function handleReceived(type: string, storageKey: string) {
+  return (items: any[]) => {
+    window.dispatchEvent(
+      new CustomEvent("firebaseDataReceived", {
+        detail: { type, count: items.length },
+      })
+    );
+  };
+}
+
+function getCurrentUserRole(): string {
+  try {
+    const user = JSON.parse(localStorage.getItem("sgf_user") || "{}");
+    return user.role || "";
+  } catch { return ""; }
 }
 
 export function initAutoSync(): () => void {

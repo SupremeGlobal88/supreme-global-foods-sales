@@ -12,6 +12,7 @@ import AmendmentQueues from "@/components/dispatch/AmendmentQueues";
 import ReadyOrderRows from "@/components/dispatch/ReadyOrderRows";
 import CollectAtFactorySection from "@/components/CollectAtFactory";
 import RecentlyDeliveredSection from "@/components/dispatch/RecentlyDeliveredSection";
+import StockReturnsPanel from "@/components/dispatch/StockReturnsPanel";
 
 /**
  * CLUSTER 3 (TAB3) — READY FOR DELIVERY: INVOICING & DISPATCH
@@ -20,6 +21,8 @@ import RecentlyDeliveredSection from "@/components/dispatch/RecentlyDeliveredSec
  * v2.14.0 — collect-at-factory: orders flagged collectionMethod
  * "customer_collect" stay off the trip sheet; the customer collects at the
  * factory and signs on collection (CollectAtFactorySection below the rows).
+ * v2.16.0 — Stock Returns panel sits between collect-at-factory and recently
+ * delivered: office activates a return on an invoice and allocates the outcome.
  */
 
 export default function ReadyDispatchPanel() {
@@ -45,7 +48,7 @@ export default function ReadyDispatchPanel() {
     .filter((o: any) => o.orderType !== "quote" && o.orderType !== "sample" && o.collectionMethod !== "customer_collect" && o.status === "ready")
     .sort((a: any, b: any) => {
       const da = a.deliveryDate ? new Date(a.deliveryDate + "T00:00:00").getTime() : Number.MAX_SAFE_INTEGER;
-      const db = b.deliveryDate ? new Date(b.deliveryDate + "T00:00:00").getTime() : Number.MAX_SAFE_INTEGER;
+      const db = b.deliveryDate ? new Date(b.deliveryDate + "T00:00:00"getTime() : Number.MAX_SAFE_INTEGER;
       if (da !== db) return da - db;
       return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
     });
@@ -149,6 +152,7 @@ export default function ReadyDispatchPanel() {
       <AmendmentQueues pendingAmendments={q.pendingAmendments} openShortReports={q.openShortReports} substitutions={q.substitutionOrders} getCustomer={getCustomer} onConfirm={q.handleConfirmAmendment} onReviewShort={q.handleReviewShort} amendBusyId={q.amendBusyId} shortBusyId={q.shortBusyId} />
       <ReadyOrderRows readyOrders={readyOrders} checkedIds={checkedIds} onToggle={toggleChecked} invoiceFor={invoiceFor} getCustomer={getCustomer} onPhoto={(o) => { photoTargetRef.current = o; setTimeout(() => photoFileRef.current?.click(), 50); }} photoBusyId={inv.photoBusyId} trailFor={trailFor} onTrail={setTrailFor} flagBusyId={flagBusyId} onCollectFlag={toggleCollectAtFactory} notifyList={notifyList} notifyIdx={notifyIdx} onNotifyIdx={setNotifyIdx} onWhatsApp={(o) => notifyWhatsApp(o, getCustomer, invoiceFor)} onEmail={(o) => notifyEmail(o, getCustomer, user, invoiceFor)} currentStop={currentStop} />
       <CollectAtFactorySection orders={collectOrders} getCustomer={getCustomer} invoiceFor={invoiceFor} />
+      <StockReturnsPanel />
       <RecentlyDeliveredSection orders={deliveredOrders} getCustomer={getCustomer} />
       <input ref={photoFileRef} type="file" accept="image/*" capture="environment" className="hidden" onChange={(e) => inv.handlePhoto(e.target.files?.[0])} />
     </div>

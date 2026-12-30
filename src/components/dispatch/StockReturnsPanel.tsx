@@ -489,7 +489,7 @@ export default function StockReturnsPanel() {
                 <span className="flex-1 min-w-0 text-xs font-body truncate" style={{ color: "#E8E8E9" }}>{it.productName}</span>
                 <span className="text-[10px] font-mono-data text-[#8A8B8C]">delivered {it.quantity}{it.unitLabel ? ` ${it.unitLabel}` : ""}</span>
                 <input type="number" min={0} max={it.quantity} placeholder="return qty"
-                  value={selItems[i]?.qty ?? ""
+                  value={selItems[i]?.qty ?? ""}
                   onChange={(e) => setSelItems((p) => ({ ...p, [i]: { ...(p[i] || { reason: "", resolution: "credit" }), qty: e.target.value } }))}
                   className="input-field w-24 text-right" style={{ fontSize: "0.8rem", padding: "5px 8px" }} />
                 <select value={selItems[i]?.resolution || "credit"}

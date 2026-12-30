@@ -79,9 +79,13 @@ export default function Login() {
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   /* ── Cloud-first: fetch users via tRPC so smartSync blocks if local empty ── */
+  // v2.15.1 — self-heal the login list: on a brand-new device the list can
+  // briefly hold the hardcoded defaults until the cloud pull lands; poll
+  // lightly so a newly created user always appears within seconds.
   const usersQuery = trpc.user.list.useQuery(undefined, {
     refetchOnWindowFocus: false,
-    staleTime: 60000,
+    staleTime: 5000,
+    refetchInterval: 5000,
   });
 
   const allUsers = usersQuery.data || [];

@@ -230,7 +230,7 @@ export async function collectStockReturn(input: {
       customerId: order.customerId,
       invoiceId: inv?.id ?? null,
       invoiceNumber: sr.invoiceNumber,
-      amount,
+      amount: Number(amount.toFixed(2)),
       reason: `Stock return on ${sr.orderNumber}`,
     });
     if (res?.creditNote) creditNoteNumber = res.creditNote.creditNoteNumber;
@@ -307,7 +307,7 @@ export async function markStockReturnedAtFactory(sr: StockReturn, by: string): P
   const updated = saveReturnOnOrder(next);
   if (!updated) return { ok: false, message: "Order not found." };
   mirrorReturnRequest(next);
-  try { await pushOrder(next); } catch {}
+  try { await pushOrder(updated); } catch {}
   notify(
     "Returned stock arrived at factory",
     `${sr.orderNumber}: ${sr.items.reduce((s, i) => s + Number(i.qty), 0)} unit(s) marked returned by ${by}. Review the holding area and allocate the outcome.`,

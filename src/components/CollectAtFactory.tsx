@@ -8,7 +8,7 @@ import SendInvoiceBox from "@/components/SendInvoiceBox";
 import { openPhotoViewer } from "@/lib/photoViewer";
 
 /**
- * COLLECT AT FACTORY (v2.14.0) — ready orders the customer collects at the
+ * COLLECT AT FACTORY (v2.14.7) — ready orders the customer collects at the
  * factory themselves. These orders never appear on the driver's trip sheet.
  * The office (or factory) records the collection here: the customer signs
  * (required) with an optional photo, and the order closes as delivered.

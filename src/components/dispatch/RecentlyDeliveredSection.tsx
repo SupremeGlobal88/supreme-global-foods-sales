@@ -2,6 +2,7 @@ import { useState } from "react";
 import { CheckCircle } from "lucide-react";
 import OrderProofGallery from "@/components/OrderProofGallery";
 import SendInvoiceBox from "@/components/SendInvoiceBox";
+import { useAuth } from "@/hooks/useAuth";
 
 /**
  * v2.14.1 — RECENTLY DELIVERED: the moment an order is signed for (driver at
@@ -13,6 +14,8 @@ import SendInvoiceBox from "@/components/SendInvoiceBox";
  */
 export default function RecentlyDeliveredSection({ orders, getCustomer }: { orders: any[]; getCustomer: (id: any) => any }) {
   const [openId, setOpenId] = useState<any | null>(null);
+  const { user } = useAuth();
+  const isSuperAdmin = user?.role === "super_admin";
   if (!orders || orders.length === 0) return null;
   return (
     <div style={{ borderTop: "1px solid #18191A" }}>
@@ -24,11 +27,21 @@ export default function RecentlyDeliveredSection({ orders, getCustomer }: { orde
       {orders.map((o: any) => {
         const cust = getCustomer(o.customerId);
         const open = openId === o.id;
+        // v2.15.6 — photos can never be skipped; flag orders with no proof
+        // photo so the Super Admin can attach one from the device gallery.
+        const missingPhoto = !(o.deliveryPhotos || []).length && !o.collectionPhoto && !o.dispatchPhoto;
         return (
           <div key={o.id} style={{ borderBottom: "1px solid #18191A" }}>
             <div className="flex items-center gap-3 px-4 py-3 flex-wrap">
               <div className="min-w-0 flex-1">
-                <div className="font-mono-data text-xs" style={{ color: "#4ADE80" }}>{o.orderNumber}</div>
+                <div className="font-mono-data text-xs flex items-center gap-2 flex-wrap" style={{ color: "#4ADE80" }}>
+                  {o.orderNumber}
+                  {missingPhoto && (
+                    <span className="text-[9px] font-body px-1.5 py-0.5 rounded" style={{ backgroundColor: "rgba(212,168,67,0.15)", color: "#D4A843" }}>
+                      missing photo — open to attach
+                    </span>
+                  )}
+                </div>
                 <div className="text-xs text-[#E8E8E9] font-body">{cust?.name || o.customerName || "N/A"}</div>
                 <div className="text-[10px] text-[#8A8B8C] font-body">
                   {o.deliveredAt ? new Date(o.deliveredAt).toLocaleString("en-ZA", { dateStyle: "short", timeStyle: "short" }) : "—"}

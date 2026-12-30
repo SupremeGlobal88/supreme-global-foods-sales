@@ -1,9 +1,10 @@
 import { openPhotoViewer } from "@/lib/photoViewer";
+import AddProofPhotoButton from "@/components/AddProofPhotoButton";
 
 /**
  * v2.14.1 — every photo and signature recorded against an order, in one
- * place. Every item opens full size in the app's built-in viewer (save /
- * copy from there) — thumbnails are never the only view.
+ * place. Every item opens full size in a new tab (save / copy / print from
+ * there) — thumbnails are never the only view.
  *   Photos: dispatch photo (office), delivery photos (driver), collection
  *           photo (factory collect).
  *   Signatures: customer delivery signature, customer collection signature.
@@ -46,6 +47,13 @@ export default function OrderProofGallery({ order }: { order: any }) {
             </div>
           </button>
         ))}
+        {/* v2.15.6 — photos can never be skipped; Super Admin attaches a
+            missing proof photo from this device's gallery. */}
+        <div className="flex flex-col gap-1 justify-center">
+          <AddProofPhotoButton order={order} kind="delivery" />
+          <AddProofPhotoButton order={order} kind="collection" />
+          <AddProofPhotoButton order={order} kind="dispatch" />
+        </div>
       </div>
     </div>
   );

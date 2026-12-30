@@ -49,16 +49,21 @@ import { getStorageItem, setStorageItem } from "./compressedStorage";
 
 // ---------- low-level store helpers (same direct-write pattern as the app) ----------
 
+// v2.16.4 — route through the compressed-storage wrapper. Raw
+// localStorage.getItem on sgf_orders/sgf_products/sgf_invoices returns the
+// LZ-compressed blob (these keys are ALWAYS stored compressed), JSON.parse
+// threw, and every readStore-based flow (recordReturn, reviewHolding,
+// recordDeliveryException, amendments) silently saw an empty store and
+// failed with "Order not found — try again in a moment."
 function readStore(key: string): any[] {
   try {
-    const raw = localStorage.getItem(key);
-    return raw ? JSON.parse(raw) : [];
+    return JSON.parse(getStorageItem(key) || "[]");
   } catch {
     return [];
   }
 }
 function writeStore(key: string, value: any[]) {
-  localStorage.setItem(key, JSON.stringify(value));
+  setStorageItem(key, JSON.stringify(value));
 }
 
 function notifyOrdersChanged() {
@@ -516,66 +521,59 @@ export async function recordReturn(
     return { ok: true, message: `Return recorded — goods are in the holding area. Credit note ${creditNoteNumber} issued.`, creditNoteNumber };
   } catch (e: any) {
     console.warn("[factoryScenarios] return:", e?.message);
-    return { ok: false, message: "The return could not be saved — please try again." };
+    return { ok: false, message: "Could not record the return — please try again." };
   }
 }
 
-/** Office reviews holding: return goods to sellable stock or discard them. */
+/** Office review of the holding area: restock to sellable or discard. */
 export async function reviewHolding(
-  stockItemId: any,
-  qty: number,
-  action: "to_sellable" | "discard",
-  byUser: string,
-  note?: string
-): Promise<boolean> {
+  productId: any,
+  units: number,
+  action: "restock" | "discard",
+  byUser: string
+): Promise<{ ok: boolean; message: string }> {
   try {
     const products = readStore("sgf_products");
-    const idx = products.findIndex((p: any) => p.id == stockItemId);
-    if (idx < 0) return false;
+    const idx = products.findIndex((p: any) => p.id == productId);
+    if (idx < 0) return { ok: false, message: "Product not found." };
     const prod = products[idx];
-    const holding = Number(prod.holdingQty) || 0;
-    const units = Number(qty);
-    if (!Number.isFinite(units) || units <= 0 || units > holding) return false;
-    const nowIso = new Date().toISOString();
-    const updated: any = {
-      ...prod,
-      holdingQty: round2(holding - units),
-      holdingHistory: [
-        ...(prod.holdingHistory || []),
-        { at: nowIso, by: byUser, qty: units, action, note: note || "" },
-      ],
-    };
-    if (action === "to_sellable") {
-      updated.quantity = round2((Number(prod.quantity) || 0) + units);
+    const holdingQty = Number(prod.holdingQty) || 0;
+    if (units <= 0 || units > holdingQty) {
+      return { ok: false, message: `Enter between 1 and ${holdingQty} units (currently in holding).` };
     }
-    products[idx] = updated;
+    prod.holdingQty = round2(holdingQty - units);
+    if (action === "restock") {
+      prod.quantity = round2((Number(prod.quantity) || 0) + units);
+    }
+    prod.holdingHistory = [
+      ...(prod.holdingHistory || []),
+      { at: new Date().toISOString(), by: byUser, qty: units, action: action === "restock" ? "restocked" : "discarded" },
+    ];
     writeStore("sgf_products", products);
     reloadFromStorage(["sgf_products"]);
     try { await pushProducts(products); } catch (e: any) { console.warn("[factoryScenarios] push stock:", e?.message); }
-    await audit(action === "to_sellable" ? "HOLDING_TO_SELLABLE" : "HOLDING_DISCARD", "product", stockItemId,
-      `${units} units of ${prod.name || stockItemId} ${action === "to_sellable" ? "returned to sellable stock" : "discarded from holding"}. Remaining holding: ${updated.holdingQty}.`,
+    await audit("HOLDING_REVIEW", "product", productId,
+      `${units} units of ${prod.productName || productId} ${action === "restock" ? "restocked to sellable" : "discarded (write-off)"} from the holding area by ${byUser}. Holding now ${prod.holdingQty}.`,
       byUser);
-    return true;
+    return { ok: true, message: action === "restock" ? `${units} units returned to sellable stock.` : `${units} units discarded (write-off).` };
   } catch (e: any) {
-    console.warn("[factoryScenarios] review holding:", e?.message);
-    return false;
+    console.warn("[factoryScenarios] holding review:", e?.message);
+    return { ok: false, message: "Could not update the holding area — please try again." };
   }
 }
 
 // ---------- ITEM 7 — at-the-door delivery exceptions ----------
 
 export interface DeliveryExceptionInput {
-  type: string; // short | damaged | refused | partial | other
-  note: string;
+  type: "refused" | "damaged" | "short" | "partial";
+  reason: string;
   photos: string[];
-  checkIn: { lat: number; lng: number; at: string; distanceKm?: number | null } | null;
 }
 
 /**
- * DRIVER AT THE DOOR — exception instead of delivery (script item 7).
- * Refused / damaged / short / partial: the order moves into an exception
- * state (status "delivery_exception") so the office can see it and decide.
- * Nothing is auto-returned or restocked — the office resolves it explicitly.
+ * Driver/rep raises a delivery exception with photos. The order moves to
+ * status "delivery_exception" — the office resolves it (re-deliver,
+ * mark delivered, cancel/write-off). Exceptions NEVER auto-create returns.
  */
 export async function recordDeliveryException(
   orderId: any,
@@ -585,19 +583,17 @@ export async function recordDeliveryException(
   try {
     const { all, idx, order } = findOrder(orderId);
     if (!order) return { ok: false, message: "Order not found — try again in a moment." };
-    if (order.status !== "ready") return { ok: false, message: "This order is no longer on the trip sheet." };
-    if (!input.type) return { ok: false, message: "Select the issue type first." };
     const nowIso = new Date().toISOString();
     all[idx] = {
       ...order,
       status: "delivery_exception",
       deliveryException: {
-        type: input.type,
-        note: input.note || null,
-        photos: input.photos || [],
-        checkIn: input.checkIn || null,
         at: nowIso,
         by: byUser,
+        type: input.type,
+        reason: input.reason,
+        photos: input.photos,
+        checkIn: null,
         resolution: null,
       },
       updatedAt: nowIso,
@@ -606,24 +602,17 @@ export async function recordDeliveryException(
     reloadFromStorage(["sgf_orders"]);
     try { await pushOrder(all[idx]); } catch (e: any) { console.warn("[factoryScenarios] push:", e?.message); }
     notifyOrdersChanged();
-    const typeLabel = { short: "Short delivery", damaged: "Damaged goods", refused: "Delivery refused", partial: "Partial delivery", other: "Other issue" }[input.type] || input.type;
     await audit("DELIVERY_EXCEPTION", "order", orderId,
-      `Delivery exception on ${order.orderNumber || orderId} by ${byUser}: ${typeLabel}${input.note ? ` — ${input.note}` : ""}${input.photos?.length ? ` (${input.photos.length} photo(s))` : ""}. Order moved to exception state — awaiting office resolution.`,
+      `Delivery exception on ${order.orderNumber || orderId} by ${byUser}: ${input.type} — ${input.reason}. AWAITING OFFICE RESOLUTION.`,
       byUser);
-    return { ok: true, message: `${typeLabel} recorded. The office will resolve this — continue to your next stop.` };
+    return { ok: true, message: "Exception recorded — the office will resolve it (re-deliver / deliver / cancel)." };
   } catch (e: any) {
     console.warn("[factoryScenarios] delivery exception:", e?.message);
-    return { ok: false, message: "The exception could not be saved — please try again." };
+    return { ok: false, message: "Could not record the exception — please try again." };
   }
 }
 
-/**
- * OFFICE RESOLUTION of a delivery exception (script item 7).
- *  re_deliver — order goes back to Ready and re-joins the trip sheet
- *  delivered — the office confirms delivery after sorting it out with the customer
- *  cancel    — write-off; order cancelled (stock/invoicing handled via the
- *              normal office flows — exceptions never auto-create returns)
- */
+/** Office resolution of a delivery exception. */
 export async function resolveDeliveryException(
   orderId: any,
   action: "re_deliver" | "delivered" | "cancel",
@@ -631,147 +620,81 @@ export async function resolveDeliveryException(
 ): Promise<{ ok: boolean; message: string }> {
   try {
     const { all, idx, order } = findOrder(orderId);
-    if (!order || order.status !== "delivery_exception") return { ok: false, message: "This exception has already been resolved." };
+    if (!order) return { ok: false, message: "Order not found." };
     const nowIso = new Date().toISOString();
-    let next: any = { ...order, updatedAt: nowIso };
-    let label = "";
+    let updated: any = { ...order };
     if (action === "re_deliver") {
-      next.status = "ready";
-      label = "re-queued for delivery";
+      updated = { ...order, status: "ready", deliveryException: { ...order.deliveryException, resolution: { at: nowIso, by: byUser, action } }, updatedAt: nowIso };
     } else if (action === "delivered") {
-      next.status = "delivered";
-      next.deliveredAt = nowIso;
-      next.deliveredBy = byUser;
-      next.deliveryIssue = order.deliveryException?.note || order.deliveryException?.type || null;
-      label = "marked delivered by the office";
+      updated = { ...order, status: "delivered", deliveredAt: nowIso, deliveredBy: byUser, deliveryException: { ...order.deliveryException, resolution: { at: nowIso, by: byUser, action } }, updatedAt: nowIso };
     } else {
-      next.status = "cancelled";
-      label = "cancelled (write-off)";
+      updated = { ...order, status: "cancelled", deliveryException: { ...order.deliveryException, resolution: { at: nowIso, by: byUser, action } }, updatedAt: nowIso };
     }
-    next.deliveryException = { ...order.deliveryException, resolution: { action, at: nowIso, by: byUser } };
-    all[idx] = next;
+    all[idx] = updated;
     writeStore("sgf_orders", all);
     reloadFromStorage(["sgf_orders"]);
     try { await pushOrder(all[idx]); } catch (e: any) { console.warn("[factoryScenarios] push:", e?.message); }
     notifyOrdersChanged();
-    try { await utilsLikeInvalidate(); } catch {}
     await audit("DELIVERY_EXCEPTION_RESOLVED", "order", orderId,
-      `Delivery exception on ${order.orderNumber || orderId} resolved by ${byUser}: ${label}.`,
+      `Delivery exception on ${order.orderNumber || orderId} RESOLVED by ${byUser}: ${action === "re_deliver" ? "re-queued for delivery" : action === "delivered" ? "marked delivered" : "order cancelled (write-off)"}.`,
       byUser);
-    return { ok: true, message: `Order ${label}.` };
+    return { ok: true, message: action === "re_deliver" ? "Order re-queued for delivery." : action === "delivered" ? "Order marked delivered." : "Order cancelled (write-off)." };
   } catch (e: any) {
     console.warn("[factoryScenarios] resolve exception:", e?.message);
     return { ok: false, message: "Could not resolve the exception — please try again." };
   }
 }
 
-async function utilsLikeInvalidate() {
-  // No direct tRPC access from the lib layer; the views invalidate themselves.
-  return;
-}
-
-// ---------- SCRIPT g.iv–vii — AT-THE-DOOR RETURNS / EXCHANGES ----------
+// ---------- SCRIPT g.iv–vii — at-the-door returns / exchanges ----------
 
 export interface DoorReturnItem {
-  itemIndex: number; // index into the ORDER's items array
-  qty: number;
-  reason: string;
-}
-
-export interface DoorExchangeItem {
   stockItemId: any;
   productName: string;
   qty: number;
-  unitPrice: number;
-  unitLabel?: string | null;
-  conversion?: number;
+  unitLabel?: string;
+  reason: string;
+  unitPrice?: number;
 }
 
-export interface DoorReturnInput {
-  invoiceId: any;
-  items: DoorReturnItem[];
-  exchangeType: "none" | "same" | "different";
-  exchangeItems: DoorExchangeItem[] | null; // for "different"
-  photo: string | null;
-  customerSignature: string | null;
-  repSignature: string | null;
+export interface DoorExchangeInput {
+  type: "none" | "same" | "different";
+  /** "different" only — replacement lines */
+  items?: DoorReturnItem[];
 }
 
 /**
- * DRIVER / REP AT THE CUSTOMER (script g.iv–vii):
- * selects the invoice, the items + quantities coming back, the reason, a
- * photo of the returned stock, and collects BOTH signatures (customer + rep).
- * The entry lands as `doorReturns[].status = "pending_approval"` — a manager
- * or super admin must approve before any goods move or any credit note is
- * issued. NOTHING happens automatically.
+ * At-the-door return/exchange: customer + rep signatures, photo, and an
+ * optional exchange. Lands as `doorReturns[]` pending MANAGER approval.
+ * approve (reviewDoorReturn): goods to holding, CN issued, exchanges handled.
  */
 export async function recordDoorReturn(
-  input: DoorReturnInput,
+  orderId: any,
+  items: DoorReturnItem[],
+  invoiceNumber: string,
+  customerSignature: string,
+  repSignature: string,
+  photo: string,
+  exchange: DoorExchangeInput,
   byUser: string
 ): Promise<{ ok: boolean; message: string; pendingId?: number }> {
   try {
-    const invoices = readStore("sgf_invoices");
-    const invoice = invoices.find((i: any) => i.id == input.invoiceId && i.status !== "cancelled" && !i.creditNote);
-    if (!invoice) return { ok: false, message: "Select a valid invoice first." };
-    const { all, idx, order } = findOrder(invoice.orderId);
-    if (!order) return { ok: false, message: "The order for that invoice was not found." };
-    if (!input.customerSignature) return { ok: false, message: "The customer must sign for the return/exchange." };
-    if (!input.repSignature) return { ok: false, message: "You (the rep/driver) must sign too." };
-    if (!input.photo) return { ok: false, message: "Take a photo of the returned stock." };
-
-    const returned: any[] = [];
-    for (const r of input.items || []) {
-      const it = (order.items || [])[r.itemIndex];
-      if (!it) continue;
-      const qty = Number(r.qty);
-      if (!Number.isFinite(qty) || qty <= 0) continue;
-      if (qty > (Number(it.quantity) || 0)) {
-        return { ok: false, message: `Cannot return ${qty} of ${it.productName} — only ${it.quantity} on the invoice.` };
-      }
-      returned.push({
-        stockItemId: it.stockItemId,
-        productName: it.productName || "Unknown product",
-        qty,
-        unitLabel: it.unitLabel || null,
-        unitPrice: Number(it.unitPrice) || 0,
-        reason: r.reason || "No reason given",
-      });
-    }
-    if (returned.length === 0) return { ok: false, message: "Enter a quantity for at least one returned item." };
-
-    if (input.exchangeType === "different" && !(input.exchangeItems || []).length) {
-      return { ok: false, message: "Select the replacement item(s) for the exchange." };
-    }
-    if (input.exchangeType === "same") {
-      const first = returned[0];
-      if (returned.length !== 1) return { ok: false, message: "A same-item swap must return exactly one line — record multiple lines as separate returns." };
-      if (!first.stockItemId) return { ok: false, message: "Same-item swap needs a stocked product line." };
-    }
-
+    const { all, idx, order } = findOrder(orderId);
+    if (!order) return { ok: false, message: "Order not found." };
     const nowIso = new Date().toISOString();
-    const pendingId = Date.now() + Math.random();
-    all[idx] = {
-      ...order,
-      doorReturns: [
-        ...(order.doorReturns || []),
-        {
-          id: pendingId,
-          at: nowIso,
-          by: byUser,
-          invoiceNumber: invoice.invoiceNumber,
-          items: returned,
-          exchange: {
-            type: input.exchangeType,
-            items: input.exchangeType === "different" ? (input.exchangeItems || []) : [],
-          },
-          photo: input.photo,
-          customerSignature: input.customerSignature,
-          repSignature: input.repSignature,
-          status: "pending_approval" as "pending_approval" | "approved" | "rejected",
-        },
-      ],
-      updatedAt: nowIso,
+    const pendingId = Date.now();
+    const entry = {
+      id: pendingId,
+      at: nowIso,
+      by: byUser,
+      invoiceNumber,
+      items,
+      customerSignature,
+      repSignature,
+      photo,
+      exchange,
+      status: "pending_approval",
     };
+    all[idx] = { ...order, doorReturns: [...(order.doorReturns || []), entry], updatedAt: nowIso };
     writeStore("sgf_orders", all);
     reloadFromStorage(["sgf_orders"]);
     try { await pushOrder(all[idx]); } catch (e: any) { console.warn("[factoryScenarios] push:", e?.message); }

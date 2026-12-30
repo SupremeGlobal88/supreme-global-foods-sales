@@ -215,10 +215,14 @@ export async function collectStockReturn(input: {
       reason: it.reason || "stock return",
       unitLabel: it.unitLabel,
     }));
-    const amount = returnsForInvoice.reduce((sum: number, r: any) => {
+    // unitPrice is EXCL VAT — the customer PAID incl VAT, so the credit note
+    // must refund the full invoiced value. create() derives subtotal/VAT from
+    // the total when no line items are passed, so gross up by 15% here.
+    const amountExclVat = returnsForInvoice.reduce((sum: number, r: any) => {
       const line = (order.items || [])[r.itemIndex];
       return sum + (Number(line?.unitPrice || line?.price || 0) * Number(r.qty));
     }, 0);
+    const amount = Number((amountExclVat * 1.15).toFixed(2));
     const rawInv = getStorageItem("sgf_invoices");
     const invoicesArr: any[] = rawInv ? JSON.parse(rawInv) : [];
     const inv = invoicesArr.find((i: any) => i.invoiceNumber === sr.invoiceNumber);
@@ -226,7 +230,7 @@ export async function collectStockReturn(input: {
       customerId: order.customerId,
       invoiceId: inv?.id ?? null,
       invoiceNumber: sr.invoiceNumber,
-      amount: Number(amount.toFixed(2)),
+      amount,
       reason: `Stock return on ${sr.orderNumber}`,
     });
     if (res?.creditNote) creditNoteNumber = res.creditNote.creditNoteNumber;
@@ -303,7 +307,7 @@ export async function markStockReturnedAtFactory(sr: StockReturn, by: string): P
   const updated = saveReturnOnOrder(next);
   if (!updated) return { ok: false, message: "Order not found." };
   mirrorReturnRequest(next);
-  try { await pushOrder(updated); } catch {}
+  try { await pushOrder(next); } catch {}
   notify(
     "Returned stock arrived at factory",
     `${sr.orderNumber}: ${sr.items.reduce((s, i) => s + Number(i.qty), 0)} unit(s) marked returned by ${by}. Review the holding area and allocate the outcome.`,

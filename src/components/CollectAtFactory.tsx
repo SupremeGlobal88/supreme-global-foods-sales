@@ -124,8 +124,11 @@ export default function CollectAtFactorySection({ orders, getCustomer, invoiceFo
         deliveredAt: now,
         collectedAt: now,
         collectionNotes: "Customer collected at factory",
+        // v2.14.6 — same items-wipe guard as the collect flag: without
+        // items, order.update rebuilt the order with zero lines (R0.00).
         updatedAt: now,
       };
+      if (Array.isArray(collectingFor.items) && collectingFor.items.length > 0) payload.items = collectingFor.items;
       if (collectPhoto) payload.collectionPhoto = collectPhoto;
       await updateOrder.mutateAsync({ id: collectingFor.id, data: payload });
       try { await pushOrder({ ...collectingFor, ...payload }); } catch (e: any) { console.warn("[collect] push:", e?.message); }

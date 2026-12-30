@@ -637,16 +637,24 @@ export default function PickingView() {
                             style={{ backgroundColor: "#0A0A0B", border: "1px solid #2A2B2C", color: "#E8E8E9" }}
                           />
                           {!subPick && (
-                            <div className="rounded-md" style={{ border: "1px solid #18191A", maxHeight: 176, overflowY: "auto" }}>
+                            <div className="rounded-md" style={{ border: "1px solid #18191A", maxHeight: 320, overflowY: "auto" }}>
                               {(() => {
                                 const q = subQuery.trim().toLowerCase();
-                                const candidates = ((products || []) as any[])
+                                // v2.15.2 — the full catalogue (200+ products) must be
+                                // reachable from this picker. The old 8-item cap only ever
+                                // showed the first products in list order (all "TUBED"),
+                                // so loose variants, barrels etc. looked missing. Cap is
+                                // now generous, and a hint shows how many remain + that
+                                // typing narrows the search.
+                                const pool = ((products || []) as any[])
                                   .filter((p: any) => p && typeof p === "object")
                                   .filter((p: any) => !items.some((x: any) => String(x.stockItemId) === String(p.id)))
-                                  .filter((p: any) => !q || (p.productName || "").toLowerCase().includes(q) || (p.productCode || "").toLowerCase().includes(q))
-                                  .slice(0, 8);
+                                  .filter((p: any) => !q || (p.productName || "").toLowerCase().includes(q) || (p.productCode || "").toLowerCase().includes(q));
+                                const candidates = pool.slice(0, 60);
                                 if (candidates.length === 0) return <div className="px-2 py-2 text-[10px] font-body" style={{ color: "#5A5B5C" }}>No matching products — try another search.</div>;
-                                return candidates.map((p: any) => (
+                                return (
+                                  <>
+                                    {candidates.map((p: any) => (
                                   <button
                                     key={p.id}
                                     type="button"
@@ -660,7 +668,14 @@ export default function PickingView() {
                                       {Number(p.quantity) <= 0 ? " — check the barrel before using this" : ""}
                                     </span>
                                   </button>
-                                ));
+                                    ))}
+                                    {pool.length > candidates.length && (
+                                      <div className="px-2 py-2 text-[10px] font-body" style={{ color: "#5A5B5C" }}>
+                                        Showing {candidates.length} of {pool.length} — type a name or code to narrow it down
+                                      </div>
+                                    )}
+                                  </>
+                                );
                               })()}
                             </div>
                           )}

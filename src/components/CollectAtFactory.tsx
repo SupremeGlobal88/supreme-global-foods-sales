@@ -2,6 +2,7 @@ import { useState, useRef, useEffect } from "react";
 import { trpc } from "@/providers/trpc";
 import { reloadFromStorage } from "@/lib/dataService";
 import { pushOrder } from "@/lib/firebaseSync";
+import { useAuth } from "@/hooks/useAuth";
 import { Camera, CheckCircle, Pencil, Warehouse, X } from "lucide-react";
 import SendInvoiceBox from "@/components/SendInvoiceBox";
 import { openPhotoViewer } from "@/lib/photoViewer";
@@ -15,38 +16,78 @@ import { openPhotoViewer } from "@/lib/photoViewer";
 export default function CollectAtFactorySection({ orders, getCustomer, invoiceFor }: any) {
   const utils = trpc.useUtils();
   const updateOrder = trpc.order.update.useMutation();
+  const { user } = useAuth();
+  const recordPay = trpc.invoice.recordPayment.useMutation();
   const [collectingFor, setCollectingFor] = useState<any | null>(null);
   const [justCollected, setJustCollected] = useState<any | null>(null);
   const [collectSigData, setCollectSigData] = useState<string | null>(null);
   const [collectPhoto, setCollectPhoto] = useState<string | null>(null);
   const [collectBusy, setCollectBusy] = useState(false);
+  // v2.14.7 — COD collections: the office marks Cash or EFT. For Cash the
+  // office confirms the amount received AND signs for the cash; the amount is
+  // allocated to the customer's invoice immediately. For EFT the office
+  // records the EFT reference (allocation happens later via bank import).
+  const [payMethod, setPayMethod] = useState<"cash" | "eft">("cash");
+  const [cashAmount, setCashAmount] = useState("");
+  const [officeSigData, setOfficeSigData] = useState<string | null>(null);
+  const [eftRef, setEftRef] = useState("");
   const collectSigRef = useRef<HTMLCanvasElement | null>(null);
+  const officeSigRef = useRef<HTMLCanvasElement | null>(null);
   const collectPhotoRef = useRef<HTMLInputElement | null>(null);
   const collectSigDrawing = useRef(false);
   const collectSigDirty = useRef(false);
   const collectSigLast = useRef<{ x: number; y: number } | null>(null);
+  const officeSigDrawing = useRef(false);
+  const officeSigDirty = useRef(false);
+  const officeSigLast = useRef<{ x: number; y: number } | null>(null);
 
-  // Size the signature canvas when the modal opens
+  // Size the signature canvases when the modal opens
   useEffect(() => {
     if (!collectingFor) return;
     const canvas = collectSigRef.current;
-    if (!canvas) return;
-    canvas.width = Math.max(320, canvas.parentElement?.clientWidth || 600);
-    canvas.height = 140;
-    const ctx = canvas.getContext("2d");
-    if (ctx) {
-      ctx.fillStyle = "#FFFFFF";
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      ctx.strokeStyle = "#111111";
-      ctx.lineWidth = 2.5;
-      ctx.lineCap = "round";
-      ctx.lineJoin = "round";
+    if (canvas) {
+      canvas.width = Math.max(320, canvas.parentElement?.clientWidth || 600);
+      canvas.height = 140;
+      const ctx = canvas.getContext("2d");
+      if (ctx) {
+        ctx.fillStyle = "#FFFFFF";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.strokeStyle = "#111111";
+        ctx.lineWidth = 2.5;
+        ctx.lineCap = "round";
+        ctx.lineJoin = "round";
+      }
     }
     setCollectSigData(null);
     setCollectPhoto(null);
     collectSigDirty.current = false;
     collectSigDrawing.current = false;
     collectSigLast.current = null;
+    setPayMethod("cash");
+    setCashAmount(collectingFor && collectingFor.total ? String(Number(collectingFor.total).toFixed(2)) : "");
+    setOfficeSigData(null);
+    setEftRef("");
+    officeSigDirty.current = false;
+    officeSigDrawing.current = false;
+    officeSigLast.current = null;
+    const off = officeSigRef.current;
+    if (off) {
+      setTimeout(() => {
+        const c = officeSigRef.current;
+        if (!c) return;
+        c.width = Math.max(320, c.parentElement?.clientWidth || 600);
+        c.height = 120;
+        const ctx = c.getContext("2d");
+        if (ctx) {
+          ctx.fillStyle = "#FFFFFF";
+          ctx.fillRect(0, 0, c.width, c.height);
+          ctx.strokeStyle = "#111111";
+          ctx.lineWidth = 2.5;
+          ctx.lineCap = "round";
+          ctx.lineJoin = "round";
+        }
+      }, 50);
+    }
   }, [collectingFor]);
 
   function collectSigPos(e: any) {
@@ -86,6 +127,47 @@ export default function CollectAtFactorySection({ orders, getCustomer, invoiceFo
     collectSigDirty.current = false;
     setCollectSigData(null);
   }
+  function officeSigPos(e: any) {
+    const canvas = officeSigRef.current!;
+    const rect = canvas.getBoundingClientRect();
+    return { x: e.clientX - rect.left, y: e.clientY - rect.top };
+  }
+  function officeSigStart(e: any) {
+    officeSigDrawing.current = true;
+    officeSigDirty.current = true;
+    officeSigLast.current = officeSigPos(e);
+    try { (e.target as Element).setPointerCapture?.(e.pointerId); } catch {}
+  }
+  function officeSigMove(e: any) {
+    if (!officeSigDrawing.current || !officeSigLast.current) return;
+    const canvas = officeSigRef.current!;
+    const ctx = canvas.getContext("2d")!;
+    const pos = officeSigPos(e);
+    ctx.beginPath();
+    ctx.moveTo(officeSigLast.current.x, officeSigLast.current.y);
+    ctx.lineTo(pos.x, pos.y);
+    ctx.stroke();
+    officeSigLast.current = pos;
+  }
+  function officeSigEnd() {
+    officeSigDrawing.current = false;
+    officeSigLast.current = null;
+    const canvas = officeSigRef.current;
+    if (canvas && officeSigDirty.current) setOfficeSigData(canvas.toDataURL("image/png"));
+  }
+  function officeSigClear() {
+    const canvas = officeSigRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d")!;
+    ctx.fillStyle = "#FFFFFF";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    officeSigDirty.current = false;
+    setOfficeSigData(null);
+  }
+  const isCod = !!collectingFor && (collectingFor.paymentTerms === "cod" || collectingFor.paymentTerms === "COD");
+  const cashOk = Number(cashAmount) > 0 && !!officeSigData;
+  const eftOk = eftRef.trim().length > 0;
+  const paymentReady = !isCod || (payMethod === "cash" ? cashOk : eftOk);
   async function handleCollectPhoto(file: File | undefined) {
     if (!file || !collectingFor) return;
     setCollectBusy(true);
@@ -115,7 +197,18 @@ export default function CollectAtFactorySection({ orders, getCustomer, invoiceFo
   }
   async function confirmCollectAtFactory() {
     if (!collectingFor || !collectSigData) return;
+    const isCodOrder = collectingFor.paymentTerms === "cod" || collectingFor.paymentTerms === "COD";
+    if (isCodOrder && payMethod === "cash" && !cashOk) {
+      alert("Please enter the cash amount received and have the office sign for the cash.");
+      return;
+    }
+    if (isCodOrder && payMethod === "eft" && !eftOk) {
+      alert("Please enter the EFT reference before confirming.");
+      return;
+    }
     setCollectBusy(true);
+    let allocResult: any = null;
+    let allocError: string | null = null;
     try {
       const now = new Date().toISOString();
       const payload: any = {
@@ -130,7 +223,48 @@ export default function CollectAtFactorySection({ orders, getCustomer, invoiceFo
       };
       if (Array.isArray(collectingFor.items) && collectingFor.items.length > 0) payload.items = collectingFor.items;
       if (collectPhoto) payload.collectionPhoto = collectPhoto;
+      // v2.14.7 — COD payment marking on the order
+      if (isCodOrder) {
+        payload.codPaymentMethod = payMethod;
+        if (payMethod === "cash") {
+          payload.cashReceived = {
+            amount: Number(cashAmount),
+            receivedBy: user?.name || "office",
+            receivedAt: now,
+            officeSignature: officeSigData,
+          };
+        } else {
+          payload.eftReference = eftRef.trim();
+          payload.eftConfirmedBy = user?.name || "office";
+          payload.eftConfirmedAt = now;
+        }
+      }
       await updateOrder.mutateAsync({ id: collectingFor.id, data: payload });
+      // v2.14.7 — cash received at the factory is allocated to the customer's
+      // invoice immediately (EFT is allocated later via the bank import).
+      if (isCodOrder && payMethod === "cash") {
+        const inv = invoiceFor(collectingFor.id);
+        if (inv) {
+          try {
+            allocResult = await recordPay.mutateAsync({
+              invoiceId: inv.id,
+              amount: Number(cashAmount),
+              paymentMethod: "cash",
+              paymentDate: now,
+              referenceNumber: `COLLECT ${collectingFor.orderNumber}`,
+              notes: `Cash received at factory collection, confirmed and signed by ${user?.name || "office"}.`,
+            });
+            try { await utils.invoice.list.invalidate(); } catch {}
+            try { await utils.collections.getDailyReport.invalidate(); } catch {}
+            try { await utils.collections.getStats.invalidate(); } catch {}
+          } catch (e: any) {
+            allocError = e?.message || "allocation failed";
+            console.warn("[collect] cash allocation:", allocError);
+          }
+        } else {
+          allocError = "no-invoice";
+        }
+      }
       try { await pushOrder({ ...collectingFor, ...payload }); } catch (e: any) { console.warn("[collect] push:", e?.message); }
       try { await utils.order.list.invalidate(); } catch {}
       try { reloadFromStorage(["sgf_orders"]); } catch {}
@@ -138,7 +272,17 @@ export default function CollectAtFactorySection({ orders, getCustomer, invoiceFo
       setCollectingFor(null);
       setCollectSigData(null);
       setCollectPhoto(null);
-      alert(`Collection recorded for ${collectingFor.orderNumber || "order"}. The order is now marked delivered.`);
+      let msg = `Collection recorded for ${collectingFor.orderNumber || "order"}. The order is now marked collected.`;
+      if (isCodOrder && payMethod === "cash") {
+        msg = allocResult
+          ? `Collection recorded for ${collectingFor.orderNumber}. Cash of R ${Number(cashAmount).toLocaleString("en-ZA", { minimumFractionDigits: 2 })} received and allocated to invoice ${allocResult?.invoice?.invoiceNumber || ""} (marked paid/partial). Order is now collected.`
+          : allocError === "no-invoice"
+          ? `Collection recorded for ${collectingFor.orderNumber}. Cash of R ${Number(cashAmount).toLocaleString("en-ZA", { minimumFractionDigits: 2 })} recorded on the order — no invoice found to allocate to yet. Order is now collected.`
+          : `Collection recorded for ${collectingFor.orderNumber}. Cash received, but invoice allocation failed (${allocError}) — please allocate manually on the invoice. Order is now collected.`;
+      } else if (isCodOrder && payMethod === "eft") {
+        msg = `Collection recorded for ${collectingFor.orderNumber}. Marked as EFT (ref ${eftRef.trim()}). The order is now marked collected.`;
+      }
+      alert(msg);
     } catch (e: any) {
       console.warn("[collect] confirm:", e?.message);
       alert("Could not record the collection — please try again.");
@@ -175,6 +319,8 @@ export default function CollectAtFactorySection({ orders, getCustomer, invoiceFo
             {o.collectionSignature ? (
               <span className="text-[10px] font-body flex-shrink-0" style={{ color: "#4ADE80" }}>
                 <CheckCircle className="w-3 h-3 inline mr-1" />collected
+                {o.codPaymentMethod === "cash" && o.cashReceived && <> · Cash R {Number(o.cashReceived.amount || 0).toLocaleString("en-ZA", { minimumFractionDigits: 2 })}</>}
+                {o.codPaymentMethod === "eft" && <> · EFT</>}
                 {o.collectedAt && <> {new Date(o.collectedAt).toLocaleDateString("en-ZA", { dateStyle: "short", timeStyle: "short" })}</>}
               </span>
             ) : (
@@ -243,6 +389,74 @@ export default function CollectAtFactorySection({ orders, getCustomer, invoiceFo
                 <img src={collectPhoto} alt="Collection" onClick={() => openPhotoViewer(collectPhoto, "Collection photo")} className="rounded-md object-cover w-full cursor-pointer" style={{ maxHeight: 160, border: "1px solid #2A2B2C" }} title="Click to open full size" />
               </div>
             )}
+            {/* v2.14.7 — COD payment marking: Cash (office confirms amount +
+                signs, allocated to invoice immediately) or EFT (reference) */}
+            {isCod && (
+              <div className="mt-4 p-3 rounded-lg" style={{ border: "1px solid #2A2B2C", backgroundColor: "rgba(212,168,67,0.05)" }}>
+                <div className="text-[10px] font-body font-semibold mb-2" style={{ color: "#D4A843" }}>COD — how did the customer pay?</div>
+                <div className="flex gap-2 mb-3">
+                  <button
+                    type="button"
+                    onClick={() => setPayMethod("cash")}
+                    className="flex-1 text-xs font-body py-1.5 rounded-md cursor-pointer"
+                    style={{ border: "1px solid", backgroundColor: payMethod === "cash" ? "#D4A843" : "transparent", color: payMethod === "cash" ? "#000" : "#8A8B8C", borderColor: payMethod === "cash" ? "#D4A843" : "#2A2B2C" }}
+                  >
+                    Cash
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPayMethod("eft")}
+                    className="flex-1 text-xs font-body py-1.5 rounded-md cursor-pointer"
+                    style={{ border: "1px solid", backgroundColor: payMethod === "eft" ? "#D4A843" : "transparent", color: payMethod === "eft" ? "#000" : "#8A8B8C", borderColor: payMethod === "eft" ? "#D4A843" : "#2A2B2C" }}
+                  >
+                    Customer pays EFT
+                  </button>
+                </div>
+                {payMethod === "cash" ? (
+                  <>
+                    <label className="text-[10px] font-body block mb-1" style={{ color: "#8A8B8C" }}>Cash amount received (R)</label>
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      value={cashAmount}
+                      onChange={(e) => setCashAmount(e.target.value)}
+                      className="w-full text-sm font-mono-data rounded-md px-2 py-1.5 mb-3"
+                      style={{ backgroundColor: "#0A0A0B", border: "1px solid #2A2B2C", color: "#E8E8E9" }}
+                    />
+                    <div className="text-[10px] font-body mb-1" style={{ color: "#8A8B8C" }}>Office signs here to confirm the cash was received</div>
+                    <div className="rounded-lg overflow-hidden" style={{ border: "2px solid #2A2B2C", touchAction: "none" }}>
+                      <canvas
+                        ref={officeSigRef}
+                        onPointerDown={officeSigStart}
+                        onPointerMove={officeSigMove}
+                        onPointerUp={officeSigEnd}
+                        onPointerLeave={officeSigEnd}
+                        style={{ display: "block", width: "100%", height: 120, cursor: "crosshair", touchAction: "none", backgroundColor: "#fff" }}
+                      />
+                    </div>
+                    <div className="flex items-center justify-between mt-1">
+                      <span className="text-[10px] font-body" style={{ color: officeSigData ? "#4ADE80" : "#8A8B8C" }}>{officeSigData ? "Office signature captured" : "Office signature required"}</span>
+                      <button type="button" onClick={officeSigClear} className="text-[10px] font-body cursor-pointer" style={{ color: "#8A8B8C" }}>Clear</button>
+                    </div>
+                    <div className="mt-2 text-[10px] font-body" style={{ color: "#5A5B5C" }}>On confirm, this cash is allocated to the customer's invoice immediately.</div>
+                  </>
+                ) : (
+                  <>
+                    <label className="text-[10px] font-body block mb-1" style={{ color: "#8A8B8C" }}>EFT reference / proof</label>
+                    <input
+                      type="text"
+                      value={eftRef}
+                      onChange={(e) => setEftRef(e.target.value)}
+                      placeholder="e.g. EFT-12345 or bank reference"
+                      className="w-full text-sm font-mono-data rounded-md px-2 py-1.5"
+                      style={{ backgroundColor: "#0A0A0B", border: "1px solid #2A2B2C", color: "#E8E8E9" }}
+                    />
+                    <div className="mt-2 text-[10px] font-body" style={{ color: "#5A5B5C" }}>Marked as EFT — allocated to the invoice later via the bank import.</div>
+                  </>
+                )}
+              </div>
+            )}
             <div className="flex gap-2 mt-4">
               <button
                 type="button"
@@ -255,16 +469,22 @@ export default function CollectAtFactorySection({ orders, getCustomer, invoiceFo
               </button>
               <button
                 type="button"
-                disabled={collectBusy || !collectSigData}
+                disabled={collectBusy || !collectSigData || !paymentReady}
                 onClick={confirmCollectAtFactory}
                 className="flex-1 text-xs font-body font-semibold py-2 rounded-md cursor-pointer"
-                style={{ backgroundColor: collectSigData ? "#D4A843" : "#2A2B2C", color: collectSigData ? "#000" : "#5A5B5C" }}
+                style={{ backgroundColor: collectSigData && paymentReady ? "#D4A843" : "#2A2B2C", color: collectSigData && paymentReady ? "#000" : "#5A5B5C" }}
               >
                 {collectBusy ? "Saving…" : "Confirm collection"}
               </button>
             </div>
-            {!collectSigData && (
-              <div className="mt-2 text-[10px] font-body text-center" style={{ color: "#8A8B8C" }}>The customer must sign before collection can be confirmed.</div>
+            {(!collectSigData || !paymentReady) && (
+              <div className="mt-2 text-[10px] font-body text-center" style={{ color: "#8A8B8C" }}>
+                {!collectSigData
+                  ? "The customer must sign before collection can be confirmed."
+                  : payMethod === "cash"
+                  ? "Enter the cash amount and have the office sign to confirm."
+                  : "Enter the EFT reference to confirm."}
+              </div>
             )}
           </div>
         </div>

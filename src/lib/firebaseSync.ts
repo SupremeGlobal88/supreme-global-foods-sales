@@ -207,6 +207,30 @@ export function clearFirebaseConfig(): void {
 // PENDING PUSH QUEUE: Store items that couldn't be pushed because Firebase was
 // offline. When Firebase comes back online, we flush the queue automatically.
 // =============================================================================
+
+/** v2.15.4 — STATUS MONOTONICITY GUARD.
+ *  A device replaying a stale copy of an order (offline pending-queue flush,
+ *  pick tick racing the office's status change, edit on a not-yet-synced
+ *  device) stamps a FRESH updatedAt, so the stale-write guard below passes it
+ *  — and the cloud order regresses from ready back to picking on every device
+ *  ("order jumps back to picking", "can't mark ready" — reported 30 Dec 2026).
+ *  The lifecycle only ever moves forward, so a merge is forbidden from moving
+ *  status backward; cancelled/delivered are terminal and can never be
+ *  resurrected by a stale replay. Unranked states (quotes, delivery_exception)
+ *  keep the previous behaviour. */
+const STATUS_FORWARD_RANK: Record<string, number> = {
+  draft: -1, pending: 0, picking: 1, ready: 2, delivered: 3,
+};
+
+function isStatusRegression(cloudStatus: any, localStatus: any): boolean {
+  if (cloudStatus === "cancelled" && localStatus !== "cancelled") return true;
+  if (cloudStatus === "delivered" && localStatus !== "delivered") return true;
+  const c = STATUS_FORWARD_RANK[String(cloudStatus)];
+  const l = STATUS_FORWARD_RANK[String(localStatus)];
+  if (c === undefined || l === undefined) return false;
+  return l < c;
+}
+
 const PENDING_QUEUE_KEY = "sgf_pendingPushQueue";
 
 type PendingPush = { type: string; item: any; timestamp: number };
@@ -310,7 +334,12 @@ export async function pushOrder(order: any): Promise<boolean> {
           console.warn("[firebaseSync] pushOrder skipped for order", order?.id, "— cloud copy is newer (stale local replay)");
           return true;
         }
-        await set(r, { ...cloudOrder, ...cleanForFirebase(order), _syncedAt: Date.now() });
+        await set(r, {
+          ...cloudOrder,
+          ...cleanForFirebase(order),
+          ...(isStatusRegression(cloudOrder?.status, order?.status) ? { status: cloudOrder.status } : null),
+          _syncedAt: Date.now(),
+        });
         return true;
       }
     } catch { /* fall through and write normally */ }

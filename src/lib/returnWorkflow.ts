@@ -207,7 +207,6 @@ export async function collectStockReturn(input: {
   // 1) Issue the credit note NOW (standard pattern) so the office can
   //    allocate it to the invoice whenever they process the outcome.
   let creditNoteNumber: string | undefined;
-  let creditNoteId: number | string | undefined;
   try {
     const order = all[oIdx];
     const returnsForInvoice = input.items.map((it) => ({
@@ -230,10 +229,7 @@ export async function collectStockReturn(input: {
       amount: Number(amount.toFixed(2)),
       reason: `Stock return on ${sr.orderNumber}`,
     });
-    if (res?.creditNote) {
-      creditNoteNumber = res.creditNote.creditNoteNumber;
-      creditNoteId = res.creditNote.id;
-    }
+    if (res?.creditNote) creditNoteNumber = res.creditNote.creditNoteNumber;
   } catch (e: any) { console.warn("[returns] credit note:", e?.message); }
 
   // 2) Goods to holding area + restore nothing to sellable.
@@ -393,16 +389,37 @@ export async function allocateReturnOutcome(input: {
     }
   }
 
-  // Credit: allocate the credit note to the invoice using the standard
-  // accounting path (creditNote.allocateCredit — the same allocation used
-  // everywhere else in the app).
+  // Credit: the credit note was created against this invoice at collection,
+  // which already reduced the invoice balance per normal accounting
+  // (creditNote.create -> createCreditNote). Here we just record the formal
+  // allocation on the credit note (newer format) so the load-time repair and
+  // the Invoices page see a consistent trail, and stamp who applied it.
   let creditApplied = false;
   if ((input.outcome === "credit" || input.outcome === "mixed") && sr.creditNoteNumber) {
     try {
       const rawCN = getStorageItem("sgf_creditNotes");
       const creditNotes: any[] = rawCN ? JSON.parse(rawCN) : [];
       const cn = creditNotes.find((c: any) => c.creditNoteNumber === sr.creditNoteNumber);
-      if (cn) creditApplied = dataService.creditNote.allocateCredit(cn.id, input.by);
+      if (cn) {
+        const already = (cn.allocations || []).some((a: any) => a.invoiceId == (cn.invoiceId ?? null));
+        if (!already) {
+          dataService.creditNote.update({
+            id: cn.id,
+            data: {
+              allocations: [...(cn.allocations || []), {
+                invoiceId: cn.invoiceId ?? null,
+                invoiceNumber: sr.invoiceNumber,
+                amount: cn.amount,
+                allocatedAt: new Date().toISOString(),
+                allocatedBy: input.by,
+              }],
+              appliedAt: new Date().toISOString(),
+              appliedBy: input.by,
+            },
+          });
+        }
+        creditApplied = true;
+      }
     } catch (e: any) { console.warn("[returns] apply credit:", e?.message); }
   }
 

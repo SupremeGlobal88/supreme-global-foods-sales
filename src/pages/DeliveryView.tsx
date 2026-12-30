@@ -300,7 +300,482 @@ export default function DeliveryView() {
       const sr = o.stockReturn;
       if (!sr) return false;
       if (sr.status !== "awaiting_collection" && sr.status !== "checked_in") return false;
-      return sr.assignedTo === "both" || sr.assignedTo ===…[~4342 tokens omitted during compaction]…                <div className="text-[10px] text-[#8A8B8C] font-body mt-1">
+      return sr.assignedTo === "both" || sr.assignedTo === (user?.role === "driver" ? "driver" : "rep");
+    })
+    .map((o: any) => o.stockReturn);
+
+  function openReturn(sr: any) {
+    const q: Record<number, string> = {};
+    const r: Record<number, string> = {};
+    const src = all.find((o: any) => o.id == sr.orderId);
+    (src?.items || []).forEach((_: any, i: number) => { q[i] = ""; r[i] = "credit"; });
+    setSrQtys(q); setSrResolutions(r);
+    setSrCustSig(null); setSrRepSig(null); setSrPhotos([]); setSrGeo(null);
+    setSrWork(sr);
+  }
+
+  async function handleSrPhoto(file?: File | null) {
+    if (!file) return;
+    try {
+      const dataUrl = await compressImage(file);
+      setSrPhotos((p) => [...p, dataUrl]);
+    } catch {
+      alert("Could not read that photo.");
+    } finally {
+      if (srPhotoRef.current) srPhotoRef.current.value = "";
+    }
+  }
+
+  function captureSrGeo() {
+    if (!navigator.geolocation) { alert("GPS is not available on this device."); return; }
+    setSrGeoBusy(true);
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setSrGeo({ lat: pos.coords.latitude, lng: pos.coords.longitude });
+        setSrGeoBusy(false);
+      },
+      (err) => { setSrGeoBusy(false); alert("Could not get GPS: " + (err?.message || "unknown error")); },
+      { enableHighAccuracy: true, timeout: 10000, maximumAge: 60000 },
+    );
+  }
+
+  async function submitReturn() {
+    if (!srWork) return;
+    const src = all.find((o: any) => o.id == srWork.orderId);
+    if (!src) { alert("Order not found — sync and try again."); return; }
+    const items = Object.entries(srQtys)
+      .filter(([, v]) => v !== "" && Number(v) > 0)
+      .map(([i, v]) => ({
+        itemIndex: Number(i),
+        productId: (src.items || [])[Number(i)]?.productId,
+        productName: (src.items || [])[Number(i)]?.productName,
+        qty: Number(v),
+        unitLabel: (src.items || [])[Number(i)]?.unitLabel,
+        reason: "stock return",
+        resolution: (srResolutions[Number(i)] === "replacement" ? "replacement" : "credit") as "replacement" | "credit",
+      }));
+    if (!items.length) { alert("Enter a return quantity for at least one item."); return; }
+    setSrBusy(true);
+    try {
+      if (srGeo) await returnGeoCheckIn(srWork, srGeo).catch(() => {});
+      const resolutions = new Set(items.map((i) => i.resolution));
+      const res = await collectStockReturn({
+        sr: srWork, items,
+        resolution: resolutions.size > 1 ? "mixed" : items[0].resolution,
+        customerSignature: srCustSig || "", repSignature: srRepSig || "",
+        photos: srPhotos, by: user?.name || "driver",
+      });
+      alert(res.message);
+      if (res.ok) {
+        setSrWork(null);
+        try { await utils.order.list.invalidate(); } catch {}
+        try { await utils.stock.list.invalidate(); } catch {}
+      }
+    } finally {
+      setSrBusy(false);
+    }
+  }
+
+  async function handlePhoto(file: File | undefined) {
+    if (!file) return;
+    if (photos.length >= MAX_PHOTOS) return;
+    setPhotoBusy(true);
+    try {
+      const dataUrl = await compressImage(file);
+      // Upload to Firebase Storage when available; keep the compressed
+      // dataUrl as fallback so the flow never breaks.
+      const url = await uploadOrderPhoto(activeId, "delivery", dataUrl);
+      setPhotos((prev) => [...prev, url || dataUrl]);
+    } catch (e: any) {
+      alert("Could not read that photo: " + (e?.message || "unknown error"));
+    } finally {
+      setPhotoBusy(false);
+      if (fileRef.current) fileRef.current.value = "";
+    }
+  }
+
+  function resetForm() {
+    setActiveId(null);
+    setSignature(null);
+    setPhotos([]);
+    setNote("");
+    setCheckedIn(null);
+    setIssueType("");
+    setSealNumber("");
+    setSealPhoto(null);
+    setCodPayMethod("cash");
+  }
+
+  async function handleSealPhoto(file: File | undefined) {
+    if (!file) return;
+    setSealBusy(true);
+    try {
+      const dataUrl = await compressImage(file);
+      const url = await uploadOrderPhoto(activeId, "seal", dataUrl);
+      setSealPhoto(url || dataUrl);
+    } catch (e: any) {
+      alert("Could not read that photo: " + (e?.message || "unknown error"));
+    } finally {
+      setSealBusy(false);
+      if (sealFileRef.current) sealFileRef.current.value = "";
+    }
+  }
+
+  /** Confirm delivery: write proof fields + status onto the order and push to
+   *  Firebase through the same cloud path as the tRPC mutations. */
+  async function confirmDelivery(order: any) {
+    if (!signature) { alert("Please get the customer's signature first."); return; }
+    // CLUSTER 4 — COD stops need the sealed-bag proof before confirming
+    const isCodStop = order.paymentTerms === "cod" && order.orderType !== "sample";
+    // v2.14.5 — EFT COD: no bag is sealed; the office allocates the EFT later.
+    if (isCodStop && codPayMethod === "cash") {
+      if (!/^[0-9]{6}$/.test(sealNumber)) { alert("Enter the 6-digit seal number the customer sealed the bag with."); return; }
+      if (!sealPhoto) { alert("Take a photo of the sealed money bag before confirming."); return; }
+    }
+    if (!confirm(`Mark ${order.orderNumber} as delivered?`)) return;
+    setBusy(true);
+    try {
+      // v2.13.6 — read the compressed key through the wrapper (raw parse throws).
+      const raw = getStorageItem("sgf_orders");
+      const allOrders: any[] = raw ? JSON.parse(raw) : [];
+      const idx = allOrders.findIndex((o: any) => o.id == order.id);
+      if (idx < 0) { alert("Order not found — try again in a moment."); return; }
+      const nowIso = new Date().toISOString();
+      allOrders[idx] = {
+        ...allOrders[idx],
+        status: "delivered",
+        deliveredAt: nowIso,
+        deliveredBy: user?.name || "",
+        deliverySignature: signature,
+        deliveryPhotos: photos,
+        deliveryNote: note || null,
+        // CLUSTER 3 — check-in GEO + issue captured at the door (audit trail)
+        deliveryCheckIn: checkedIn || null,
+        deliveryIssue: issueType || null,
+        // CLUSTER 4 — sealed money bag (COD cash): admin opens & counts back at
+        // office. v2.14.5 — EFT COD records the method instead; no bag, and the
+        // order never appears in the Cash Up bag queue (it only lists orders with
+        // cashSeal.status === "sealed").
+        cashSeal: isCodStop && codPayMethod === "cash"
+          ? { sealNumber, sealPhoto, expected: Number(order.total || 0), at: nowIso, by: user?.name || "", status: "sealed" }
+          : (allOrders[idx].cashSeal || null),
+        codPaymentMethod: isCodStop ? codPayMethod : (allOrders[idx].codPaymentMethod || null),
+        updatedAt: nowIso,
+      };
+      setStorageItem("sgf_orders", JSON.stringify(allOrders));
+      reloadFromStorage(["sgf_orders"]);
+      try { await pushOrder(allOrders[idx]); } catch (e: any) { console.warn("[DeliveryView] Firebase push:", e?.message); }
+      // Notify the rest of the app (orders list, stats, invoices)
+      try { window.dispatchEvent(new CustomEvent("firebaseDataReceived", { detail: { type: "orders", count: 1 } })); } catch {}
+      try {
+        await utils.order.list.invalidate();
+        await utils.order.getStats.invalidate();
+        await utils.invoice.list.invalidate();
+        await utils.invoice.get.invalidate();
+        await utils.salesRep.dashboard.invalidate();
+        await utils.salesRep.sampleReport.invalidate();
+      } catch {}
+      resetForm();
+      // Script: the moment the customer signs, an email + WhatsApp are generated
+      // for the customer — offer both, prefilled (browser blocks auto-popups).
+      setDeliveryNotice({ order: allOrders[idx], customer: getCustomer(order) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /** ITEM 7 — report a delivery exception INSTEAD of delivering (refused /
+   *  damaged / short / partial). The order leaves the trip sheet and moves to
+   *  an exception state for the office to resolve — nothing is auto-returned. */
+  async function reportException(order: any) {
+    if (!issueType) { alert("Select the issue type first (e.g. Refused, Damaged)."); return; }
+    const typeLabel = { short: "Short delivery", damaged: "Damaged goods", refused: "Delivery refused", partial: "Partial delivery", other: "Other issue" }[issueType] || "Issue";
+    if (!confirm(`Report ${typeLabel} on ${order.orderNumber}? The order will leave your trip sheet and go to the office to resolve.`)) return;
+    setExceptionBusy(true);
+    // Upload the delivery photos to Storage; keep each dataUrl as fallback.
+    const photoUrls = await Promise.all((photos || []).map((p: string) => uploadOrderPhoto(order.id, "exception", p)));
+    const res = await recordDeliveryException(order.id, {
+      type: issueType,
+      note: note || "",
+      photos: photoUrls.map((u, i) => u || photos[i]),
+      checkIn: checkedIn || null,
+    }, user?.name || "driver");
+    setExceptionBusy(false);
+    if (res.ok) {
+      resetForm();
+      try { await utils.order.list.invalidate(); } catch {}
+      try { await utils.order.getStats.invalidate(); } catch {}
+    }
+    alert(res.message);
+  }
+
+  /** SCRIPT g.iv–vii — reset the return/exchange form. */
+  function resetRet() {
+    setRetOpen(false);
+    setRetInvoiceId(null);
+    setRetQtys({});
+    setRetReason("");
+    setRetExchange("none");
+    setRetExId(null);
+    setRetExQty("1");
+    setRetExPrice("");
+    setRetExUnit("");
+    setRetPhoto(null);
+    setRetCustSig(null);
+    setRetRepSig(null);
+  }
+
+  async function handleRetPhoto(file: File | undefined) {
+    if (!file) return;
+    setRetPhotoBusy(true);
+    try {
+      const dataUrl = await compressImage(file);
+      const url = await uploadOrderPhoto(activeId, "doorReturn", dataUrl);
+      setRetPhoto(url || dataUrl);
+    } catch (e: any) {
+      alert("Could not read that photo: " + (e?.message || "unknown error"));
+    } finally {
+      setRetPhotoBusy(false);
+      if (retFileRef.current) retFileRef.current.value = "";
+    }
+  }
+
+  /** SCRIPT g.iv–vii — record a customer return/exchange at the door with
+   *  both signatures. It lands as pending approval — a manager approves
+   *  before goods move or a credit note is issued. */
+  async function submitDoorReturn(order: any) {
+    if (!retInvoiceId) { alert("Select the invoice first."); return; }
+    const items = Object.entries(retQtys)
+      .map(([k, v]) => ({ itemIndex: Number(k), qty: Number(v), reason: retReason }))
+      .filter((x) => Number.isFinite(x.qty) && x.qty > 0);
+    if (items.length === 0) { alert("Enter a quantity for at least one returned item."); return; }
+    let exchangeItems: any[] | null = null;
+    if (retExchange === "different") {
+      const p = (products || []).find((x: any) => String(x.id) === String(retExId));
+      if (!p) { alert("Select the replacement product."); return; }
+      const qty = Number(retExQty);
+      if (!Number.isFinite(qty) || qty <= 0) { alert("Replacement qty must be more than zero."); return; }
+      exchangeItems = [{
+        stockItemId: p.id,
+        productName: p.name || p.productName || "Replacement",
+        qty,
+        unitPrice: Number(retExPrice) || Number(p.unitPrice) || 0,
+        unitLabel: retExUnit || null,
+        conversion: Number(p.conversion) || 1,
+      }];
+    }
+    const label = retExchange === "none" ? "return" : retExchange === "same" ? "same-item exchange" : "exchange for a different item";
+    if (!confirm(`Record a ${label} on the selected invoice? It will await manager approval — no goods move and no credit note until then.`)) return;
+    setRetBusy(true);
+    const res = await recordDoorReturn({
+      invoiceId: retInvoiceId,
+      items,
+      exchangeType: retExchange,
+      exchangeItems,
+      photo: retPhoto,
+      customerSignature: retCustSig,
+      repSignature: retRepSig,
+    }, user?.name || "driver");
+    setRetBusy(false);
+    if (res.ok) {
+      resetRet();
+      try { await utils.order.list.invalidate(); } catch {}
+      try { await utils.invoice.list.invalidate(); } catch {}
+      try { await utils.stock.list.invalidate(); } catch {}
+    }
+    alert(res.message);
+  }
+
+  // CLUSTER 4 — delivery confirmation text for the customer (email + WhatsApp)
+  function deliveryNoticeText() {
+    if (!deliveryNotice) return "";
+    const o = deliveryNotice.order;
+    const inv = invoiceFor(o.id);
+    return [
+      `Hi ${(deliveryNotice.customer?.name || o.customerName || "there").split(" ")[0]},`,
+      ``,
+      `Your Supreme Global Foods order ${o.orderNumber}${inv ? ` (invoice ${inv.invoiceNumber})` : ""} was delivered and signed for at ${new Date(o.deliveredAt).toLocaleTimeString("en-ZA", { hour: "2-digit", minute: "2-digit" })}.`,
+      o.paymentTerms === "cod" && o.orderType !== "sample" ? `Amount: R ${Number(o.total || 0).toLocaleString("en-ZA", { minimumFractionDigits: 2 })} (COD — ${o.codPaymentMethod === "eft" ? "customer will pay by EFT" : "received"}).` : "",
+      ``,
+      `Thank you for your business.`,
+      `— Supreme Global Foods`,
+    ].filter(Boolean).join("\n");
+  }
+  function sendDeliveryWhatsApp() {
+    const phone = String(deliveryNotice?.customer?.cellPhone || deliveryNotice?.customer?.phone || "").replace(/\D/g, "");
+    if (!phone) { alert("No cell number on the customer record."); return; }
+    const intl = phone.startsWith("0") ? "27" + phone.slice(1) : phone;
+    window.open(`https://wa.me/${intl}?text=${encodeURIComponent(deliveryNoticeText())}`, "_blank");
+  }
+  function sendDeliveryEmail() {
+    const email = deliveryNotice?.customer?.email;
+    if (!email) { alert("No email address on the customer record."); return; }
+    window.open(`mailto:${email}?subject=${encodeURIComponent(`Delivered — ${deliveryNotice?.order?.orderNumber} — Supreme Global Foods`)}&body=${encodeURIComponent(deliveryNoticeText())}`, "_self");
+  }
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h1 className="font-display font-semibold text-white" style={{ fontSize: "clamp(1.8rem, 3vw, 2.5rem)", letterSpacing: "-0.03em" }}>Trip Sheet</h1>
+        <p className="text-[#8A8B8C] font-body text-sm mt-1">
+          {readyOrders.length} stop{readyOrders.length === 1 ? "" : "s"} on today's run, in delivery order{deliveredToday.length > 0 ? ` · ${deliveredToday.length} delivered today` : ""}
+        </p>
+        {/* CLUSTER 3 — invoice generation lives on TAB3 (ReadyDispatchPanel);
+            here the driver only sees each stop's invoice number + pricing. */}
+        {deliveryNotice && (
+          <div className="card-surface mt-4 p-4 space-y-3" style={{ borderLeft: "4px solid #25D366" }}>
+            <div className="flex items-center justify-between">
+              <span className="text-xs text-[#8A8B8C] font-body">
+                Delivered {deliveryNotice.order.orderNumber} — the moment the customer signs, send their confirmation:
+              </span>
+              <button type="button" onClick={() => setDeliveryNotice(null)} className="text-[#8A8B8C] hover:text-white cursor-pointer"><X className="w-4 h-4" /></button>
+            </div>
+            <div className="flex gap-2 flex-wrap">
+              <button type="button" onClick={sendDeliveryWhatsApp} className="btn-secondary text-xs" style={{ borderColor: "rgba(37,211,102,0.3)", color: "#25D366" }}>
+                <MessageCircle className="w-3 h-3" /> WhatsApp Customer
+              </button>
+              <button type="button" onClick={sendDeliveryEmail} className="btn-secondary text-xs" style={{ borderColor: "rgba(59,130,246,0.3)", color: "#3B82F6" }}>
+                <Mail className="w-3 h-3" /> Email Customer
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {readyOrders.length === 0 && (
+        <div className="card-surface p-10 text-center">
+          <CheckCircle className="w-10 h-10 mx-auto mb-3" style={{ color: "#4ADE80" }} />
+          <div className="font-display font-semibold text-white text-lg">All clear</div>
+          <div className="text-[#8A8B8C] font-body text-sm mt-1">Nothing is waiting to go out right now.</div>
+        </div>
+      )}
+
+      {readyOrders.map((order: any, stopIndex: number) => {
+        const customer = getCustomer(order);
+        const isSample = order.orderType === "sample";
+        const isCod = order.paymentTerms === "cod";        const isActive = activeId === order.id;
+        // CLUSTER 3 — NO-SKIP RULE: a stop only unlocks once every stop before
+        // it has been delivered. The next stop shows as "Up next".
+        const prevStopsDone = readyOrders.slice(0, stopIndex).every((o: any) => o.status === "delivered");
+        const unlocked = stopIndex === 0 || prevStopsDone;
+        const inv = invoiceFor(order.id);
+        return (
+          <div key={order.id} className="card-surface overflow-hidden" style={{ borderLeft: `4px solid ${isActive ? "#D4A843" : unlocked ? "#4ADE80" : "#2A2B2C"}`, opacity: unlocked ? 1 : 0.45 }}>
+            {/* Order header */}
+            <div className="p-4">
+              <div className="flex items-start justify-between gap-3 flex-wrap">
+                <div className="min-w-0">
+                  <div className="font-mono-data text-sm" style={{ color: "#D4A843" }}>
+                    <span className="inline-flex items-center justify-center w-5 h-5 rounded-full text-[10px] font-bold mr-1.5" style={{ backgroundColor: unlocked ? "rgba(74,222,128,0.15)" : "#2A2B2C", color: unlocked ? "#4ADE80" : "#8A8B8C" }}>{stopIndex + 1}</span>
+                    {order.orderNumber}
+                    {isSample && <span className="ml-2 status-badge text-xs" style={{ backgroundColor: "rgba(212,168,67,0.15)", color: "#D4A843" }}><FlaskConical className="w-3 h-3 inline" /> SAMPLE</span>}
+                  </div>
+                  <div className="font-body font-semibold text-white mt-0.5">{customer?.name || order.customerName || "N/A"}</div>
+                </div>
+                <span className="status-badge flex-shrink-0" style={{ backgroundColor: unlocked ? "rgba(74,222,128,0.15)" : "rgba(138,139,140,0.1)", color: unlocked ? "#4ADE80" : "#8A8B8C" }}>
+                  <Truck className="w-3 h-3 inline mr-1" /> {unlocked ? "Ready" : "Waiting"}
+                </span>
+              </div>
+              <div className="flex items-center gap-4 mt-2 text-xs text-[#8A8B8C] font-body flex-wrap">
+                {order.deliveryDate && (
+                  <span className="flex items-center gap-1"><Calendar className="w-3 h-3" /> {new Date(order.deliveryDate + "T00:00:00").toLocaleDateString("en-ZA")}</span>
+                )}
+                {(order.deliveryAddress || customer?.physicalAddress) && (
+                  <span className="flex items-center gap-1 min-w-0"><MapPin className="w-3 h-3 flex-shrink-0" /><span className="truncate">{order.deliveryAddress || customer?.physicalAddress}</span></span>
+                )}
+                {customer?.phone && (
+                  <a href={`tel:${String(customer.phone).replace(/\s+/g, "")}`} className="flex items-center gap-1" style={{ color: "#4ADE80" }}>
+                    <Phone className="w-3 h-3" /> {customer.phone}
+                  </a>
+                )}
+              </div>
+
+              {/* CLUSTER 3 — driver is part of the office: full invoice pricing
+                  visible on the trip sheet (per Collin's confirmation). */}
+              {inv && (
+                <div className="mt-3 p-2.5 rounded-lg flex items-center justify-between" style={{ backgroundColor: "rgba(74,222,128,0.06)", border: "1px solid rgba(74,222,128,0.25)" }}>
+                  <span className="text-xs font-body text-[#4ADE80] flex items-center gap-1.5">
+                    <FileText className="w-3 h-3" /> Invoice {inv.invoiceNumber}
+                  </span>
+                  <span className="text-[10px] text-[#8A8B8C] font-body">{inv.status === "paid" ? "PAID" : inv.status === "sent" ? "Sent" : inv.status === "overdue" ? "Overdue" : inv.status}</span>
+                </div>
+              )}
+              {!inv && !isSample && (
+                <div className="mt-3 p-2.5 rounded-lg flex items-center gap-1.5" style={{ backgroundColor: "rgba(239,68,68,0.06)", border: "1px solid rgba(239,68,68,0.3)" }}>
+                  <AlertTriangle className="w-3 h-3 text-[#EF4444]" />
+                  <span className="text-[10px] font-body text-[#EF4444]">No invoice yet — office generates on TAB3 (Ready — Invoicing &amp; Dispatch) before the run</span>
+                </div>
+              )}
+              {isSample && (
+                <div className="mt-3 p-2.5 rounded-lg text-xs font-body" style={{ backgroundColor: "rgba(212,168,67,0.06)", border: "1px solid rgba(212,168,67,0.2)", color: "#D4A843" }}>
+                  <FlaskConical className="w-3 h-3 inline mr-1" /> SAMPLE — no charge
+                </div>
+              )}
+
+              {/* Items — driver sees quantities AND full invoice line pricing */}
+              <div className="mt-3 space-y-1">
+                {(order.items || []).map((it: any, i: number) => (
+                  <div key={i} className="flex items-center justify-between text-sm py-1" style={{ borderBottom: "1px solid #18191A" }}>
+                    <span className="text-[#E8E8E9] font-body truncate">{it.productName}{it.unitLabel ? <span className="text-[#8A8B8C] text-xs ml-1">({it.unitLabel})</span> : ""}</span>
+                    <span className="text-white font-display font-semibold flex-shrink-0 ml-3">
+                      {it.quantity}{it.unitLabel ? ` ${it.unitLabel}` : ""}
+                      {!isSample && <span className="text-[#8A8B8C] font-normal text-xs ml-2">R {Number(it.lineTotal || 0).toLocaleString("en-ZA", { minimumFractionDigits: 2 })}</span>}
+                    </span>
+                  </div>
+                ))}
+              </div>
+              {!isSample && (
+                <div className="flex justify-end gap-4 text-sm mt-1 pt-1">
+                  <span className="text-[#8A8B8C]">Subtotal: <span className="text-white">R {Number(order.subtotal || 0).toLocaleString("en-ZA", { minimumFractionDigits: 2 })}</span></span>
+                  <span className="text-[#8A8B8C]">VAT 15%: <span className="text-white">R {Number(order.vatAmount || 0).toLocaleString("en-ZA", { minimumFractionDigits: 2 })}</span></span>
+                  <span className="font-display font-semibold" style={{ color: "#D4A843" }}>R {Number(order.total || 0).toLocaleString("en-ZA", { minimumFractionDigits: 2 })}</span>
+                </div>
+              )}
+              {isCod && !isSample && (
+                <div className="mt-2 p-3 rounded-lg flex items-center justify-between" style={{ backgroundColor: "rgba(212,168,67,0.08)", border: "1px solid rgba(212,168,67,0.3)" }}>
+                  <span className="text-xs font-body" style={{ color: "#D4A843" }}><Banknote className="w-3 h-3 inline mr-1" /> COLLECT ON DELIVERY (COD)</span>
+                  <span className="font-display font-semibold text-lg" style={{ color: "#D4A843" }}>
+                    R {Number(order.total || 0).toLocaleString("en-ZA", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  </span>
+                </div>
+              )}
+
+              {/* CLUSTER 3 — per-stop action row: locked/unlocked start */}
+              {!isActive ? (
+                unlocked ? (
+                  <button type="button" onClick={() => { resetForm(); setActiveId(order.id); }} className="btn-primary w-full justify-center mt-4">
+                    <Truck className="w-4 h-4" /> {stopIndex === 0 ? "Start Delivery" : "Next Stop"}
+                  </button>
+                ) : (
+                  <div className="mt-4 p-3 rounded-lg text-xs text-center font-body" style={{ backgroundColor: "#131415", border: "1px solid #222324", color: "#8A8B8C" }}>
+                    Complete stop {stopIndex} before this one unlocks — no skipping the route
+                  </div>
+                )
+              ) : (
+                <div className="mt-4 space-y-4">
+                  {/* STEP 1 — navigate to the customer */}
+                  <button type="button" onClick={() => navigateTo(customer, order)} className="btn-secondary w-full justify-center text-sm">
+                    <Navigation className="w-4 h-4" /> Navigate to {customer?.name || order.customerName || "customer"} (Google Maps)
+                  </button>
+
+                  {/* STEP 2 — check-in with GEO before the order opens for signature */}
+                  {!checkedIn ? (
+                    <button
+                      type="button"
+                      disabled={geoBusy}
+                      onClick={() => driverCheckIn(order, customer)}
+                      className="btn-primary w-full justify-center"
+                      style={{ backgroundColor: "#6366F1", opacity: geoBusy ? 0.6 : 1 }}
+                    >
+                      <LocateFixed className="w-4 h-4" />
+                      {geoBusy ? "Getting GPS..." : "Check In at Customer (GPS)"}
+                    </button>
+                  ) : (
+                    <div className="p-3 rounded-lg" style={{ backgroundColor: "rgba(99,102,241,0.06)", border: "1px solid rgba(99,102,241,0.3)" }}>
+                      <div className="flex items-center gap-2 text-xs font-body" style={{ color: "#6366F1" }}>
+                        <UserCheck className="w-4 h-4" /> Checked in at {new Date(checkedIn.at).toLocaleTimeString("en-ZA", { hour: "2-digit", minute: "2-digit" })}
+                      </div>
+                      <div className="text-[10px] text-[#8A8B8C] font-body mt-1">
                         GPS {checkedIn.lat.toFixed(5)}, {checkedIn.lng.toFixed(5)}
                         {checkedIn.distanceKm !== null && ` · ${checkedIn.distanceKm < 1 ? (checkedIn.distanceKm * 1000).toFixed(0) + " m" : checkedIn.distanceKm.toFixed(1) + " km"} from saved address`}
                       </div>

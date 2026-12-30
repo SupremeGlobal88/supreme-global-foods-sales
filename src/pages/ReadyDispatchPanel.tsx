@@ -48,7 +48,7 @@ export default function ReadyDispatchPanel() {
     .filter((o: any) => o.orderType !== "quote" && o.orderType !== "sample" && o.collectionMethod !== "customer_collect" && o.status === "ready")
     .sort((a: any, b: any) => {
       const da = a.deliveryDate ? new Date(a.deliveryDate + "T00:00:00").getTime() : Number.MAX_SAFE_INTEGER;
-      const db = b.deliveryDate ? new Date(b.deliveryDate + "T00:00:00"getTime() : Number.MAX_SAFE_INTEGER;
+      const db = b.deliveryDate ? new Date(b.deliveryDate + "T00:00:00").getTime() : Number.MAX_SAFE_INTEGER;
       if (da !== db) return da - db;
       return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
     });

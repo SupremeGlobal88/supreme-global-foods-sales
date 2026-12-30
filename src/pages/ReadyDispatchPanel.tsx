@@ -74,8 +74,14 @@ export default function ReadyDispatchPanel() {
       const now = new Date().toISOString();
       const payload: any = {
         collectionMethod: turningOn ? "customer_collect" : "delivery",
+        // v2.14.6 — without items, order.update rebuilt the order with an
+        // empty items array (total R0.00, picking dead). Without an explicit
+        // status, the edit-after-ready rule bounced a READY order back to
+        // picking (30 Dec 2026 incident, ORD-20261230-07313167).
+        status: o.status,
         updatedAt: now,
       };
+      if (Array.isArray(o.items) && o.items.length > 0) payload.items = o.items;
       await updateOrder.mutateAsync({ id: o.id, data: payload });
       try { await pushOrder({ ...o, ...payload }); } catch (e: any) { console.warn("[collect-flag] push:", e?.message); }
       try { await utils.order.list.invalidate(); } catch {}

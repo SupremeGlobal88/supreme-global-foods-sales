@@ -1,6 +1,6 @@
 import { reloadFromStorage, generateInvoiceForOrder } from "./dataService";
 import { pushOrder, pushProducts, pushInvoice, pushAudit } from "./firebaseSync";
-import { getStorageItem, setStorageItem } from "@/lib/compressedStorage";
+import { getStorageItem, setStorageItem } from "./compressedStorage";
 
 /**
  * FACTORY SCENARIOS + RETURNS — additive business flows (script v5 / 2027)

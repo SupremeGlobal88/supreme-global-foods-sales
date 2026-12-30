@@ -2,31 +2,26 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
+    <link rel="icon" type="image/png" href="/favicon.png" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
     <meta name="theme-color" content="#0A0A0B" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-    <title>Supreme Sales Command</title>
-    <script>window.SGF_APP_VERSION="2.16.1-substitution-visibility";</script>
-    <!-- Force fresh assets on every deploy — prevents stale bundles after a Cloudflare build -->
-    <meta http-equiv="Cache-Control" content="no-store, no-cache, must-revalidate, max-age=0" />
-    <meta http-equiv="Pragma" content="no-cache" />
-    <meta http-equiv="Expires" content="0" />
+    <title>Supreme Global Foods — Sales Management</title>
     <script>
+      // Version check — one-time auto reload when a new build is deployed
       (function () {
-        var v = window.SGF_APP_VERSION; // returns workflow
-        try {
-          var prev = localStorage.getItem("SGF_APP_VERSION_SEEN");
-          if (prev && prev !== v) {
-            // New build detected — bust caches and reload exactly once
-            if (!sessionStorage.getItem("SGF_RELOADED_" + v)) {
-              sessionStorage.setItem("SGF_RELOADED_" + v, "1");
-              window.location.reload(true);
-              return;
-            }
-          }
-          localStorage.setItem("SGF_APP_VERSION_SEEN", v);
-        } catch (e) {}
+        var v = "2.16.2-substitution-visibility";
+        var k = "SGF_APP_VERSION";
+        var seen = localStorage.getItem(k);
+        var rl = "SGF_APP_VERSION_SEEN";
+        var already = sessionStorage.getItem(rl);
+        if (seen && seen !== v && !already) {
+          sessionStorage.setItem(rl, v);
+          window.onbeforeunload = null;
+          window.location.reload(true);
+        }
+        localStorage.setItem(k, v);
       })();
     </script>
   </head>

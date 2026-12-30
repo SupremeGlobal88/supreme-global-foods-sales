@@ -13,6 +13,17 @@ export function useQueueHandlers(all: any[], user: any) {
   const openShortReports = all
     .map((o: any) => ({ order: o, reports: (o.shortStockReports || []).filter((r: any) => r.status === "open") }))
     .filter((x: any) => x.reports.length > 0);
+
+  // v2.15.0 — orders with picking substitutions, newest substitution first
+  // (informational queue: stock already moved, no office action required).
+  const substitutionOrders = all
+    .filter((o: any) => (o?.substitutions || []).length > 0)
+    .sort((a: any, b: any) => {
+      const la = Math.max(...(a.substitutions || []).map((s: any) => new Date(s.at).getTime()));
+      const lb = Math.max(...(b.substitutions || []).map((s: any) => new Date(s.at).getTime()));
+      return lb - la;
+    })
+    .slice(0, 15);
   // ITEM 7 — at-the-door delivery exceptions waiting for office resolution.
   const deliveryExceptions = all.filter((o: any) => o.status === "delivery_exception");
   // SCRIPT g.iv–vii — door returns/exchanges awaiting manager approval.
@@ -87,7 +98,7 @@ export function useQueueHandlers(all: any[], user: any) {
   }
 
   return {
-    pendingAmendments, openShortReports, deliveryExceptions, pendingDoorReturns,
+    pendingAmendments, openShortReports, substitutionOrders, deliveryExceptions, pendingDoorReturns,
     canApproveReturns, amendBusyId, shortBusyId, exceptionBusyId,
     handleConfirmAmendment, handleReviewShort, handleResolveException, handleReviewDoorReturn,
   };

@@ -146,7 +146,7 @@ export default function ReadyDispatchPanel() {
         </div>
       </div>
       <ExceptionQueues deliveryExceptions={q.deliveryExceptions} pendingDoorReturns={q.pendingDoorReturns} canApproveReturns={q.canApproveReturns} getCustomer={getCustomer} onResolve={q.handleResolveException} onReviewReturn={q.handleReviewDoorReturn} exceptionBusyId={q.exceptionBusyId} />
-      <AmendmentQueues pendingAmendments={q.pendingAmendments} openShortReports={q.openShortReports} getCustomer={getCustomer} onConfirm={q.handleConfirmAmendment} onReviewShort={q.handleReviewShort} amendBusyId={q.amendBusyId} shortBusyId={q.shortBusyId} />
+      <AmendmentQueues pendingAmendments={q.pendingAmendments} openShortReports={q.openShortReports} substitutions={q.substitutionOrders} getCustomer={getCustomer} onConfirm={q.handleConfirmAmendment} onReviewShort={q.handleReviewShort} amendBusyId={q.amendBusyId} shortBusyId={q.shortBusyId} />
       <ReadyOrderRows readyOrders={readyOrders} checkedIds={checkedIds} onToggle={toggleChecked} invoiceFor={invoiceFor} getCustomer={getCustomer} onPhoto={(o) => { photoTargetRef.current = o; setTimeout(() => photoFileRef.current?.click(), 50); }} photoBusyId={inv.photoBusyId} trailFor={trailFor} onTrail={setTrailFor} flagBusyId={flagBusyId} onCollectFlag={toggleCollectAtFactory} notifyList={notifyList} notifyIdx={notifyIdx} onNotifyIdx={setNotifyIdx} onWhatsApp={(o) => notifyWhatsApp(o, getCustomer, invoiceFor)} onEmail={(o) => notifyEmail(o, getCustomer, user, invoiceFor)} currentStop={currentStop} />
       <CollectAtFactorySection orders={collectOrders} getCustomer={getCustomer} invoiceFor={invoiceFor} />
       <RecentlyDeliveredSection orders={deliveredOrders} getCustomer={getCustomer} />

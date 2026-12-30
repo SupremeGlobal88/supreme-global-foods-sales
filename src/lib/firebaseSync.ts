@@ -596,6 +596,13 @@ export function initAutoSync(): () => void {
 
   const unsubs: Array<() => void> = [];
 
+  // v2.15.3 — SUBSCRIBE TO USERS FIRST. On a fresh device the login screen
+  // lists users from memory while the cloud streams in; Firebase delivers
+  // initial values in subscription-request order, and users was 15th of 21 —
+  // stuck behind the ~1MB orders payload. A newly created user (e.g. Eric)
+  // could take ~20s to appear on the new user's login screen. Subscribing to
+  // users first makes the login list converge in ~1-2s instead.
+  unsubs.push(subscribeToUsers(handleReceived("users", "sgf_users")));
   unsubs.push(subscribeToCustomers(handleReceived("customers", "sgf_customers")));
   unsubs.push(subscribeToProducts(handleReceived("products", "sgf_products")));
   unsubs.push(subscribeToOrders(handleReceived("orders", "sgf_orders")));
@@ -610,7 +617,6 @@ export function initAutoSync(): () => void {
   unsubs.push(subscribeToAccountHolds(handleReceived("accountHolds", "sgf_accountHolds")));
   unsubs.push(subscribeToReceipts(handleReceived("receipts", "sgf_receipts")));
   unsubs.push(subscribeToCreditNotes(handleReceived("creditNotes", "sgf_creditNotes")));
-  unsubs.push(subscribeToUsers(handleReceived("users", "sgf_users")));
   unsubs.push(subscribeToSalesReps(handleReceived("salesReps", "sgf_salesReps")));
   unsubs.push(subscribeToCorporateCustomers(handleReceived("corporateCustomers", "sgf_corporateCustomers")));
   unsubs.push(subscribeToPurchaseOrders(handleReceived("purchaseOrders", "sgf_purchaseOrders")));
